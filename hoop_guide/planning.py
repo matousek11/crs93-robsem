@@ -43,9 +43,10 @@ ROD_PATH_STEPS: dict[Puzzle, float] = {Puzzle.D: 0.03}
 """Distance between neighbouring path points of the rods that differ from
 PATH_STEP [m]."""
 
-ROD_POINT_STEP = 0.01
-"""Distance between neighbouring rod points the waiting hoop is checked
-against, see RodPlanner.get_rod_points [m]."""
+ROD_POINT_STEP = 0.005
+"""Distance between neighbouring rod points the hoop and the wrist are
+checked against, at most twice ROD_CLEARANCE, see is_clear_of_rod and
+RodPlanner.get_rod_points [m]."""
 
 SYNC_DISTANCE = 0.05
 """Distance of the synchronization point from the free end of the rod, along
@@ -153,17 +154,27 @@ class Kinematics(Protocol):
         """Lowest and highest angle of every joint [rad]."""
 
     def choose_joint_config(
-        self, hoop_pose: Pose, joint_angles: JointConfig
+        self,
+        hoop_pose: Pose,
+        joint_angles: JointConfig,
+        rod_points: Points3D | None = None,
     ) -> JointConfig:
         """Returns the reaching configuration nearest to the joint angles.
+
+        With rod_points only a configuration whose wrist keeps off the rod.
 
         Raises:
             NoJointConfigError: The pose is out of reach or only beyond the
                 joint limits.
         """
 
-    def get_joint_configs(self, hoop_pose: Pose) -> list[JointConfig]:
-        """Returns every reaching configuration, empty when there is none."""
+    def get_joint_configs(
+        self, hoop_pose: Pose, rod_points: Points3D | None = None
+    ) -> list[JointConfig]:
+        """Returns every reaching configuration, empty when there is none.
+
+        With rod_points only those whose wrist keeps off the rod.
+        """
 
 
 class JointFlipError(RuntimeError):
@@ -303,7 +314,10 @@ class Planning:
         return self.robot.get_joint_angles()
 
     def choose_joint_config(
-        self, hoop_pose: Pose, joint_angles: JointConfig
+        self,
+        hoop_pose: Pose,
+        joint_angles: JointConfig,
+        rod_points: Points3D | None = None,
     ) -> JointConfig:
         """Returns the reaching configuration nearest to the joint angles.
 
@@ -313,12 +327,14 @@ class Planning:
         Args:
             hoop_pose: Target pose of the hoop in the robot frame.
             joint_angles: Joint angles the move starts from [rad].
+            rod_points: Rod points the wrist must keep off, see
+                get_joint_configs, None to not check the rod.
 
         Raises:
             NoJointConfigError: The pose is out of reach, or only beyond the
-                joint limits or below the table.
+                joint limits, below the table or with the wrist at the rod.
         """
-        possible_configs = self.get_joint_configs(hoop_pose)
+        possible_configs = self.get_joint_configs(hoop_pose, rod_points)
         if not possible_configs:
             raise NoJointConfigError(
                 "No joint configuration reaches the hoop pose."
@@ -328,25 +344,35 @@ class Planning:
             key=lambda config: float(np.mean(np.abs(config - joint_angles))),
         )
 
-    def get_joint_configs(self, hoop_pose: Pose) -> list[JointConfig]:
+    def get_joint_configs(
+        self, hoop_pose: Pose, rod_points: Points3D | None = None
+    ) -> list[JointConfig]:
         """Returns every configuration that reaches the hoop pose.
 
         Those of the inverse kinematics within the joint limits of the robot,
         joints 4 and 6 at most MAX_ROLL_ANGLE from zero, that keep the robot
-        and the hoop above the table (CollisionCheck), empty when there is
-        none.
+        and the hoop above the table and the wrist off the rod
+        (CollisionCheck), empty when there is none.
 
         Args:
             hoop_pose: Target pose of the hoop in the robot frame.
+            rod_points: Points of the rod centerline the wrist must keep off,
+                shape (N, 3) in the robot frame [m], None to not check the
+                rod.
         """
         flange_pose = self.hoop_mount.to_flange_pose(hoop_pose)
-        # TODO: cut off configurations that hit the rod too.
         return [
             config
             for config in self.robot.get_ik_options(flange_pose)
             if self.robot.is_in_limits(config)
             and np.all(np.abs(config[list(ROLL_JOINTS)]) <= MAX_ROLL_ANGLE)
             and self.collision_check.is_free(config, hoop_pose)
+            and (
+                rod_points is None
+                or self.collision_check.is_wrist_clear_of_rod(
+                    config, rod_points
+                )
+            )
         ]
 
     def get_hoop_pose(self) -> Pose:
@@ -625,6 +651,17 @@ def plan_step(  # noqa: PLR0913
         if abs(next_arrival_time - arrival_time) < ARRIVAL_TOLERANCE:
             break
         arrival_time = next_arrival_time
+    else:
+        # The joint angles must reach the pose sent, also with the rod there.
+        chosen_turn, target_angles = choose_hoop_turn(
+            planner,
+            kinematics,
+            index,
+            arrival_time,
+            joint_angles,
+            previous_turn=hoop_turn,
+            can_flip=can_flip,
+        )
     return StepPlan(
         arrival_time=arrival_time,
         hoop_turn=chosen_turn,
@@ -684,6 +721,7 @@ def choose_hoop_turn(  # noqa: PLR0913
         ValueError: The planner cannot give a pose for the point.
     """
     hoop_pose = planner.get_hoop_pose(time, index)
+    rod_points = planner.get_rod_points(time)
     turn_window = 0.0 if can_flip else planner.turn_window
     joint_limits = kinematics.joint_limits
     last_error: Exception | None = None
@@ -694,7 +732,7 @@ def choose_hoop_turn(  # noqa: PLR0913
             break
         try:
             target_angles = kinematics.choose_joint_config(
-                turn_hoop(hoop_pose, hoop_turn), joint_angles
+                turn_hoop(hoop_pose, hoop_turn), joint_angles, rod_points
             )
             check_wrist_bend(target_angles)
             if not can_flip:

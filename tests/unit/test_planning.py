@@ -615,6 +615,7 @@ class FakeKinematics:
         self._is_reachable = is_reachable
         self._wrist_bend = wrist_bend
         self.tried_handles = []
+        self.rod_points = []
 
     @property
     def joint_speeds(self):
@@ -624,14 +625,15 @@ class FakeKinematics:
     def joint_limits(self):
         return JointConfig(np.full(6, -10.0)), JointConfig(np.full(6, 10.0))
 
-    def get_joint_configs(self, hoop_pose):
+    def get_joint_configs(self, hoop_pose, rod_points=None):
         try:
             return [self.choose_joint_config(hoop_pose, None)]
         except NoJointConfigError:
             return []
 
-    def choose_joint_config(self, hoop_pose, joint_angles):
+    def choose_joint_config(self, hoop_pose, joint_angles, rod_points=None):
         self.tried_handles.append(handle(hoop_pose).copy())
+        self.rod_points.append(rod_points)
         if not self._is_reachable(hoop_pose):
             raise NoJointConfigError("No joint configuration.")
         return JointConfig(
@@ -831,7 +833,7 @@ class SlowKinematics(FakeKinematics):
     def joint_speeds(self):
         return JointSpeeds(np.full(6, 1.0))
 
-    def choose_joint_config(self, hoop_pose, joint_angles):
+    def choose_joint_config(self, hoop_pose, joint_angles, rod_points=None):
         position = self._scale * hoop_pose[:3, 3]
         return JointConfig(np.r_[position, 0.0, 1.0, 0.0])
 
@@ -867,13 +869,17 @@ def test_long_step_is_aimed_at_where_the_target_is_when_it_arrives():
 def test_step_whose_arrival_does_not_settle_uses_the_last_estimate():
     # The joints are so slow that every estimate moves the arrival by more
     # than the tolerance.
-    step, _, _ = plan_slow_step(scale=1000.0)
+    step, start_angles, kinematics = plan_slow_step(scale=1000.0)
 
     np.testing.assert_allclose(
         step.hoop_pose,
         make_planner(table_motion=TURNING_TABLE).get_hoop_pose(
             step.arrival_time, 1, step.hoop_turn
         ),
+    )
+    np.testing.assert_allclose(
+        step.joint_angles,
+        kinematics.choose_joint_config(step.hoop_pose, start_angles),
     )
 
 
@@ -1027,4 +1033,54 @@ def test_planner_with_another_table_motion_moves_with_it():
     np.testing.assert_allclose(
         moved.get_hoop_pose(3.0, 2),
         make_planner(Puzzle.D, TURNING_TABLE).get_hoop_pose(3.0, 2),
+    )
+
+
+# FakeRobot puts every joint of a configuration above the table at 0.5 m.
+AT_THE_WRIST = Points3D(np.array([(0.5, 0.5, 0.5)]))
+FAR_FROM_THE_WRIST = Points3D(np.array([(0.5, 0.5, 0.5 + 1.0)]))
+
+
+def test_joint_configs_with_the_wrist_at_the_rod_are_left_out():
+    robot = FakeRobot([np.full(6, -0.9), np.full(6, 0.9)])
+
+    joint_configs = Planning(robot).get_joint_configs(HOOP_POSE, AT_THE_WRIST)
+
+    assert joint_configs == []
+
+
+def test_joint_configs_with_the_wrist_off_the_rod_stay():
+    robot = FakeRobot([np.full(6, -0.9), np.full(6, 0.9)])
+
+    joint_configs = Planning(robot).get_joint_configs(
+        HOOP_POSE, FAR_FROM_THE_WRIST
+    )
+
+    assert len(joint_configs) == 2
+
+
+def test_no_joint_config_off_the_rod_raises():
+    robot = FakeRobot([np.full(6, -0.9)])
+
+    with pytest.raises(NoJointConfigError):
+        Planning(robot).choose_joint_config(
+            HOOP_POSE, JointConfig(np.zeros(6)), AT_THE_WRIST
+        )
+
+
+def test_hoop_turn_is_chosen_with_the_rod_of_the_moment():
+    planner = make_planner(Puzzle.D, TURNING_TABLE)
+    kinematics = FakeKinematics()
+
+    choose_hoop_turn(
+        planner,
+        kinematics,
+        3,
+        2.0,
+        JointConfig(np.r_[0.0, 1.0, 0.0, 0.0, 1.0, 0.0]),
+        previous_turn=HoopTurn(),
+    )
+
+    np.testing.assert_allclose(
+        kinematics.rod_points[0], planner.get_rod_points(2.0)
     )

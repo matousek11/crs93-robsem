@@ -8,6 +8,8 @@ from hoop_guide.collision import FLANGE_RADIUS
 from hoop_guide.collision import HOOP_OUTER_RADIUS
 from hoop_guide.collision import MIN_HEIGHT
 from hoop_guide.collision import ROD_CLEARANCE
+from hoop_guide.collision import WRIST_LINK_INDEX
+from hoop_guide.collision import WRIST_RADIUS
 from hoop_guide.collision import CollisionCheck
 from hoop_guide.collision import get_lowest_hoop_height
 from hoop_guide.collision import is_clear_of_rod
@@ -160,3 +162,35 @@ def test_rod_clearance_is_checked_in_the_hoop_frame():
 
     assert not is_clear_of_rod(turned_hoop, on_the_handle)
     assert is_clear_of_rod(turned_hoop, on_the_axis)
+
+
+WRIST_CENTER = np.array([0.4, 0.1, 0.3])
+
+
+class WristAtCenter:
+    """Robot whose joint 5 is at WRIST_CENTER, the other joints far away."""
+
+    def get_link_points(self, joint_config):
+        points = np.full((6, 3), 5.0)
+        points[WRIST_LINK_INDEX] = WRIST_CENTER
+        return Points3D(points)
+
+
+@pytest.mark.parametrize(
+    ("distance", "is_clear"),
+    [
+        (WRIST_RADIUS + ROD_CLEARANCE + 0.001, True),
+        (WRIST_RADIUS + ROD_CLEARANCE - 0.001, False),
+        (0.0, False),
+    ],
+    ids=["just_outside", "just_inside", "at_the_center"],
+)
+def test_wrist_is_clear_only_with_the_rod_outside_its_ball(distance, is_clear):
+    direction = np.array([0.6, 0.0, -0.8])
+    rod_points = Points3D(
+        np.array([WRIST_CENTER + 1.0, WRIST_CENTER + distance * direction])
+    )
+
+    check = CollisionCheck(WristAtCenter())
+
+    assert check.is_wrist_clear_of_rod(JOINT_CONFIG, rod_points) is is_clear

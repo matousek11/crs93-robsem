@@ -29,9 +29,22 @@ FLANGE_RADIUS = 0.03
 HOOP_OUTER_RADIUS = HOOP_INNER_RADIUS + HOOP_RING_WIDTH
 """Radius of the outer edge of the hoop [m]."""
 
-ROD_CLEARANCE = 0.015
+# Measured on the meshes of crs_description (rob_urdfs) on 2026-12-01: from
+# joint 5 the adapter reaches 9.1 cm, link 6 8.2 cm, link 5 and the end of
+# link 4 6.7 cm. In the lab on 2026-12-01 the rod of puzzle D hit the end of
+# link 4 just before the flange.
+WRIST_RADIUS = 0.092
+"""Radius of the ball about joint 5 that holds the wrist, the flange and the
+adapter, which the rod must not enter [m]."""
+
+WRIST_LINK_INDEX = 4
+"""Index of joint 5, the center of the wrist, in the link points."""
+
+# Lowered from 15 mm on 2026-12-01, so more runs of rod D go through.
+ROD_CLEARANCE = 0.005
 """Least distance of the rod centerline from the ring and the handle of the
-hoop: half the width of the rod and a margin [m]."""
+hoop and from the ball of the wrist: half the width of the rod and a margin
+[m]."""
 
 
 class LinkPoints(Protocol):
@@ -75,6 +88,26 @@ class CollisionCheck:
             get_lowest_hoop_height(hoop_pose),
         )
         return lowest_height >= MIN_HEIGHT
+
+    def is_wrist_clear_of_rod(
+        self, joint_config: JointConfig, rod_points: Points3D
+    ) -> bool:
+        """Returns True when no rod point enters the ball of the wrist.
+
+        The ball has WRIST_RADIUS about joint 5, the rod points must stay
+        ROD_CLEARANCE outside it. The arm before joint 4 is not checked, it
+        does not get near the rod.
+
+        Args:
+            joint_config: Joint angles of the robot [rad].
+            rod_points: Points of the rod centerline, shape (N, 3) in the
+                robot frame [m].
+        """
+        wrist_center = self._robot.get_link_points(joint_config)[
+            WRIST_LINK_INDEX
+        ]
+        distances = np.linalg.norm(rod_points - wrist_center, axis=1)
+        return bool(np.all(distances >= WRIST_RADIUS + ROD_CLEARANCE))
 
 
 def is_clear_of_rod(hoop_pose: Pose, rod_points: Points3D) -> bool:

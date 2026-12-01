@@ -711,7 +711,7 @@ class PuzzleMode:
             can_flip=can_flip,
         )
         self._hoop_turn = step.hoop_turn
-        self._motion.move_to_ik(step.hoop_pose)
+        self._motion.move_to_joint_config(step.joint_angles)
         while self._motion.is_in_motion():
             self._clock.sleep(MOTION_POLL_PERIOD)
         logger.info(

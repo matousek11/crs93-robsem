@@ -196,13 +196,13 @@ class FakeMotion:
     def get_hoop_pose(self):
         return self.moves[-1][1].copy()
 
-    def get_joint_configs(self, hoop_pose):
+    def get_joint_configs(self, hoop_pose, rod_points=None):
         try:
             return [self.choose_joint_config(hoop_pose, None)]
         except NoJointConfigError:
             return []
 
-    def choose_joint_config(self, hoop_pose, joint_angles):
+    def choose_joint_config(self, hoop_pose, joint_angles, rod_points=None):
         self._clock.time += self._choice_time
         if not self._is_reachable_in_search(hoop_pose, self._clock.time):
             raise NoJointConfigError("No joint configuration.")

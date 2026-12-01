@@ -69,13 +69,13 @@ class FakeKinematics:
         lowest[0] = self._lowest_x
         return JointConfig(lowest), JointConfig(np.full(6, math.inf))
 
-    def get_joint_configs(self, hoop_pose):
+    def get_joint_configs(self, hoop_pose, rod_points=None):
         try:
             return [self.choose_joint_config(hoop_pose, None)]
         except NoJointConfigError:
             return []
 
-    def choose_joint_config(self, hoop_pose, joint_angles):
+    def choose_joint_config(self, hoop_pose, joint_angles, rod_points=None):
         if not self._is_reachable(hoop_pose):
             raise NoJointConfigError("No joint configuration.")
         config = np.zeros(6)

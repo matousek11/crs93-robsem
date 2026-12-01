@@ -72,9 +72,10 @@ READY_FLAG_DELAY = 0.0
 # The search of rod D took 105 s on the lab computer on 2026-12-01, 7 times
 # longer than on a laptop, and the plate was 15 deg off its prediction at
 # the start, which came about 130 s after the measurement. Simulated offline
-# at that table position, 8 deg ended the search early in one direction of
-# the table only, 5 deg in both, with runs of 6 to 8 deg.
-GOOD_JOINT_MARGIN = math.radians(5.0)
+# at that table position with the wrist kept off the rod, 3 deg ended the
+# search after 4.5 s in one direction of the table and after 17 s in the
+# other, where no start before 39 s had a run of 3 deg.
+GOOD_JOINT_MARGIN = math.radians(3.0)
 """Joint margin of a run of rod D after which no later start is tried, see
 find_waiting_run_schedules [rad]."""
 
@@ -265,7 +266,7 @@ def find_waiting_run_schedules(  # noqa: PLR0913
     ):
         start_time = earliest_start + search_index * WAITING_SEARCH_STEP
         for waiting_turn, waiting_angles in _get_waiting_turns(
-            planner, kinematics, start_time
+            planner, kinematics, start_time, rod_points
         ):
             lead_time = control.get_lead_time(
                 control.get_move_time(
@@ -317,14 +318,18 @@ def get_turn_time(angular_velocity: float) -> float:
 
 
 def _get_waiting_turns(
-    planner: RodPlanner, kinematics: Kinematics, start_time: float
+    planner: RodPlanner,
+    kinematics: Kinematics,
+    start_time: float,
+    rod_points: Points3D,
 ) -> list[tuple[HoopTurn, JointConfig]]:
     """Returns the ways the hoop can wait at the synchronization point.
 
     Every handle angle WAITING_HANDLE_ANGLE_STEP apart without a tilt, with
     every joint configuration that reaches it with the wrist away from its
-    singularity. The choice of the run depends on it: from a turn nearest
-    to the previous one the steps down the rod can reach only some poses.
+    singularity and off the rod points. The choice of the run depends on
+    it: from a turn nearest to the previous one the steps down the rod can
+    reach only some poses.
     """
     waiting_turns: list[tuple[HoopTurn, JointConfig]] = []
     for handle_index in range(round(2 * math.pi / WAITING_HANDLE_ANGLE_STEP)):
@@ -336,7 +341,9 @@ def _get_waiting_turns(
         hoop_pose = planner.get_hoop_pose(start_time, _SYNC_INDEX, hoop_turn)
         waiting_turns.extend(
             (hoop_turn, joint_config)
-            for joint_config in kinematics.get_joint_configs(hoop_pose)
+            for joint_config in kinematics.get_joint_configs(
+                hoop_pose, rod_points
+            )
             if get_wrist_margin(joint_config) >= 0.0
         )
     return waiting_turns
@@ -439,7 +446,16 @@ def retime_waiting_start(  # noqa: PLR0913
         start_time + time_shift, _SYNC_INDEX, waiting_turn
     )
     waiting_angles = kinematics.choose_joint_config(
-        waiting_pose, waiting_start.joint_angles
+        waiting_pose,
+        waiting_start.joint_angles,
+        _get_rod_points_during(
+            planner,
+            sent_time,
+            min(
+                get_turn_time(table_motion.angular_velocity),
+                MAX_WAITING_SEARCH_WINDOW,
+            ),
+        ),
     )
     check_wrist_bend(waiting_angles)
     lead_time = control.get_lead_time(
@@ -589,7 +605,9 @@ def _simulate_step(  # noqa: PLR0913, PLR0917
             step.arrival_time + time_offset, index, step.hoop_turn
         )
         nearby_angles = kinematics.choose_joint_config(
-            nearby_pose, joint_angles
+            nearby_pose,
+            joint_angles,
+            planner.get_rod_points(step.arrival_time + time_offset),
         )
         check_wrist_bend(nearby_angles)
         joint_margin = min(
