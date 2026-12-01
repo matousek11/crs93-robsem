@@ -33,7 +33,7 @@ Tangents are averaged over three neighbouring points, so this also sets how
 long the hoop takes to turn in a bend of the rod: two steps.
 """
 
-SYNC_DISTANCE = 0.10
+SYNC_DISTANCE = 0.05
 """Distance of the synchronization point from the free end of the rod, along
 the first segment of the rod [m]."""
 

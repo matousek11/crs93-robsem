@@ -340,7 +340,11 @@ def test_rod_d_sync_point_is_before_the_horizontal_free_tip():
 
     np.testing.assert_allclose(
         position(hoop_poses[0]),
-        (PLATE_CENTER[0] + 0.185, PLATE_CENTER[1], PLATE_HEIGHT + 0.155),
+        (
+            PLATE_CENTER[0] + 0.085 + SYNC_DISTANCE,
+            PLATE_CENTER[1],
+            PLATE_HEIGHT + 0.155,
+        ),
         atol=1e-12,
     )
     np.testing.assert_allclose(hoop_axis(hoop_poses[0]), (-1.0, 0.0, 0.0))
@@ -763,7 +767,7 @@ def plan_slow_step(scale):
 
 
 def test_long_step_is_aimed_at_where_the_target_is_when_it_arrives():
-    step, start_angles, kinematics = plan_slow_step(scale=10.0)
+    step, start_angles, kinematics = plan_slow_step(scale=20.0)
 
     lead_time = get_lead_time(
         get_move_time(start_angles, step.joint_angles, kinematics.joint_speeds)
