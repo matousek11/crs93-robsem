@@ -24,6 +24,7 @@ from hoop_guide.types import JointConfig
 from hoop_guide.types import JointSpeeds
 from hoop_guide.types import PlateDirections3D
 from hoop_guide.types import PlatePoints3D
+from hoop_guide.types import Points3D
 from hoop_guide.types import Pose
 
 PATH_STEP = 0.015
@@ -355,6 +356,21 @@ class RodPlanner:
                 the handle cannot point toward the robot base.
         """
         return self._get_hoop_poses(target_time, start_index, self.point_count)
+
+    def get_rod_points(self, target_time: float) -> Points3D:
+        """Returns the path points on the rod, for a moment.
+
+        From the free end down to STOP_HEIGHT, without the synchronization
+        point, at most PATH_STEP apart, in the robot frame [m].
+
+        Args:
+            target_time: time.monotonic at which the points hold [s].
+        """
+        return plate_to_robot_points(
+            PlatePoints3D(self._points[1:]),
+            self._table_motion.predict(target_time),
+            self._plate_height,
+        )
 
     def get_hoop_pose(
         self, target_time: float, index: int, hoop_turn: HoopTurn | None = None

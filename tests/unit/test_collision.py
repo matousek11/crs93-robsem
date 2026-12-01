@@ -7,8 +7,11 @@ from hoop_guide.collision import ARM_RADIUS
 from hoop_guide.collision import FLANGE_RADIUS
 from hoop_guide.collision import HOOP_OUTER_RADIUS
 from hoop_guide.collision import MIN_HEIGHT
+from hoop_guide.collision import ROD_CLEARANCE
 from hoop_guide.collision import CollisionCheck
 from hoop_guide.collision import get_lowest_hoop_height
+from hoop_guide.collision import is_clear_of_rod
+from hoop_guide.models.hoop_mount import GRIP_TO_HOOP_CENTER
 from hoop_guide.models.hoop_mount import HOOP_THICKNESS
 from hoop_guide.types import JointConfig
 from hoop_guide.types import Points3D
@@ -99,3 +102,61 @@ def test_lowest_point_of_the_hoop_depends_on_its_tilt(tilt, below_center):
     lowest = get_lowest_hoop_height(hoop_pose(0.2, tilt))
 
     assert lowest == pytest.approx(0.2 - below_center)
+
+
+ROD_CLEAR_HOOP = Pose(np.eye(4))
+# Just beyond the clearance from the outer edge of the ring [m].
+BESIDE_RING = HOOP_OUTER_RADIUS + ROD_CLEARANCE + 0.001
+# Just beyond the clearance from the side of the ring [m].
+BEFORE_RING = HOOP_THICKNESS / 2 + ROD_CLEARANCE + 0.001
+
+
+@pytest.mark.parametrize(
+    ("rod_point", "is_clear"),
+    [
+        ((0.0, 0.0, 0.0), True),
+        ((0.0, 0.0, 0.05), True),
+        ((0.0, -0.032, 0.0), False),
+        ((0.0, -BESIDE_RING, 0.0), True),
+        ((0.0, -0.032, BEFORE_RING), True),
+        ((0.1, 0.0, 0.0), False),
+        ((0.1, 0.0, BEFORE_RING), True),
+        ((GRIP_TO_HOOP_CENTER + ROD_CLEARANCE + 0.001, 0.0, 0.0), True),
+    ],
+    ids=[
+        "hoop_center",
+        "on_the_axis_before_the_hoop",
+        "on_the_ring",
+        "beside_the_ring",
+        "before_the_ring",
+        "on_the_handle",
+        "before_the_handle",
+        "beyond_the_grip",
+    ],
+)
+def test_rod_point_is_clear_only_away_from_the_ring_and_the_handle(
+    rod_point, is_clear
+):
+    rod_points = Points3D(np.array([(0.0, 0.0, 0.3), rod_point]))
+
+    assert is_clear_of_rod(ROD_CLEAR_HOOP, rod_points) is is_clear
+
+
+def test_rod_clearance_is_checked_in_the_hoop_frame():
+    # Hoop at (0.4, 0, 0.2), its axis along the robot x axis, its handle
+    # along the robot y axis.
+    turned_hoop = Pose(
+        np.array(
+            [
+                [0.0, 0.0, 1.0, 0.4],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.2],
+                [0.0, 0.0, 0.0, 1.0],
+            ]
+        )
+    )
+    on_the_handle = Points3D(np.array([(0.4, 0.1, 0.2)]))
+    on_the_axis = Points3D(np.array([(0.45, 0.0, 0.2)]))
+
+    assert not is_clear_of_rod(turned_hoop, on_the_handle)
+    assert is_clear_of_rod(turned_hoop, on_the_axis)

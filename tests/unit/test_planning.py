@@ -351,6 +351,21 @@ def test_rod_d_sync_point_is_before_the_horizontal_free_tip():
     np.testing.assert_allclose(handle(hoop_poses[0]), (0.0, 1.0, 0.0))
 
 
+@pytest.mark.parametrize(
+    "puzzle", [Puzzle.A1, Puzzle.B, Puzzle.D], ids=lambda p: p.value
+)
+def test_rod_points_are_the_hoop_centers_on_the_rod(puzzle):
+    planner = make_planner(puzzle, TURNING_TABLE)
+    target_time = 2.0
+
+    rod_points = planner.get_rod_points(target_time)
+
+    hoop_centers = [
+        position(hoop_pose) for hoop_pose in planner.update(target_time, 1)
+    ]
+    np.testing.assert_allclose(rod_points, hoop_centers, atol=1e-12)
+
+
 def test_rod_d_handle_rotates_with_plate_without_flipping():
     target_time = 4.0
     plate_heading = TURNING_TABLE.predict(target_time).heading

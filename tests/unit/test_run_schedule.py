@@ -3,6 +3,8 @@ import math
 import numpy as np
 import pytest
 
+from hoop_guide.control import get_lead_time
+from hoop_guide.control import get_move_time
 from hoop_guide.estimation import TableMotion
 from hoop_guide.planning import MIN_WRIST_BEND
 from hoop_guide.planning import WRIST_BEND_JOINT
@@ -12,8 +14,12 @@ from hoop_guide.planning import RodPlanner
 from hoop_guide.plate import PlatePose
 from hoop_guide.rods import Puzzle
 from hoop_guide.run_schedule import SEARCH_WINDOW
+from hoop_guide.run_schedule import WAIT_MARGIN
+from hoop_guide.run_schedule import WAITING_SEARCH_STEP
 from hoop_guide.run_schedule import RunPhase
+from hoop_guide.run_schedule import choose_waiting_start
 from hoop_guide.run_schedule import find_run_schedule
+from hoop_guide.run_schedule import find_waiting_run_schedules
 from hoop_guide.types import JointConfig
 from hoop_guide.types import JointSpeeds
 
@@ -224,3 +230,133 @@ def test_schedule_goes_down_waits_at_the_bottom_and_goes_up_in_time():
     assert schedule.steps[0].sent_time == pytest.approx(schedule.start_time)
     for earlier, later in zip(schedule.steps, schedule.steps[1:], strict=False):
         assert earlier.sent_time < earlier.arrival_time <= later.sent_time
+
+
+HOME = JointConfig(np.zeros(6))
+SEARCH_END = 3.0  # when the move to the waiting pose is sent [s]
+# Fast enough that the rod passes far around the waiting hoop [rad/s].
+FAST_ANGULAR_VELOCITY = 1.0
+
+
+def rod_d_planner(
+    angle=0.0,
+    is_facing_inward=False,
+    plate_radius=ROTATION_RADIUS,
+    angular_velocity=ANGULAR_VELOCITY,
+):
+    """Planner of rod D, whose free end points along the plate x axis.
+
+    The plate x axis faces away from ROTATION_CENTER, or toward it.
+    """
+    heading = angle + (math.pi if is_facing_inward else 0.0)
+    motion = TableMotion(
+        center_x=ROTATION_CENTER[0],
+        center_y=ROTATION_CENTER[1],
+        angular_velocity=angular_velocity,
+        t_ref=0.0,
+        pose_ref=PlatePose(
+            ROTATION_CENTER[0] + plate_radius * math.cos(angle),
+            ROTATION_CENTER[1] + plate_radius * math.sin(angle),
+            heading,
+        ),
+    )
+    return RodPlanner(Puzzle.D, motion, PLATE_HEIGHT)
+
+
+def find_all_waiting(planner, kinematics=None):
+    return find_waiting_run_schedules(
+        planner, kinematics or FakeKinematics(), HOME, HoopTurn(), now=0.0
+    )
+
+
+def find_waiting(planner, kinematics=None):
+    """Run chosen when the search ends at SEARCH_END, None without one."""
+    return choose_waiting_start(
+        find_all_waiting(planner, kinematics), SEARCH_END
+    )
+
+
+def test_waiting_start_leaves_time_to_move_there_and_stand():
+    waiting_start = find_waiting(rod_d_planner())
+
+    lead_time = get_lead_time(
+        get_move_time(
+            HOME, waiting_start.joint_angles, FakeKinematics().joint_speeds
+        )
+    )
+    earliest_start = SEARCH_END + lead_time + WAIT_MARGIN
+    assert waiting_start.lead_time == pytest.approx(lead_time)
+    assert (
+        earliest_start
+        <= waiting_start.schedule.start_time
+        < earliest_start + WAITING_SEARCH_STEP
+    )
+
+
+def test_hoop_waits_at_the_sync_point_of_the_start():
+    planner = rod_d_planner()
+
+    waiting_start = find_waiting(planner)
+
+    start_time = waiting_start.schedule.start_time
+    np.testing.assert_allclose(
+        waiting_start.hoop_pose,
+        planner.get_hoop_pose(start_time, 0, waiting_start.hoop_turn),
+    )
+    assert waiting_start.schedule.steps[0].sent_time == pytest.approx(
+        start_time
+    )
+    assert waiting_start.schedule.steps[0].index == 1
+
+
+def test_waiting_start_is_found_when_the_sync_point_is_out_of_reach_now():
+    # The sync point is reachable only on the far side of the table axis,
+    # the plate starts on the near side and turns slowly.
+    angular_velocity = 0.05
+
+    def is_reachable(pose):
+        distance = math.dist(pose[:2, 3], ROTATION_CENTER)
+        return distance < 0.17 or pose[0, 3] >= ROTATION_CENTER[0]
+
+    planner = rod_d_planner(math.pi, angular_velocity=angular_velocity)
+
+    waiting_start = find_waiting(planner, FakeKinematics(is_reachable))
+
+    quarter_turn_time = math.pi / 2 / angular_velocity
+    assert waiting_start.schedule.start_time > quarter_turn_time
+    assert waiting_start.hoop_pose[0, 3] >= ROTATION_CENTER[0]
+
+
+def test_waiting_start_where_the_rod_would_hit_the_hoop_is_not_used():
+    # Facing inward the free end points across the table axis, so while
+    # the hoop waits beyond it the turning rod sweeps through it.
+    def planner(is_facing_inward):
+        return rod_d_planner(
+            is_facing_inward=is_facing_inward,
+            plate_radius=0.1,
+            angular_velocity=FAST_ANGULAR_VELOCITY,
+        )
+
+    assert find_all_waiting(planner(is_facing_inward=False))
+    assert find_all_waiting(planner(is_facing_inward=True)) == ()
+
+
+def test_waiting_start_with_low_points_never_reachable_is_none():
+    kinematics = FakeKinematics(lambda pose: pose[2, 3] >= LOW)
+
+    assert find_all_waiting(rod_d_planner(), kinematics) == ()
+
+
+def test_waiting_starts_are_found_from_now_on_earliest_first():
+    waiting_starts = find_all_waiting(rod_d_planner())
+
+    start_times = [w.schedule.start_time for w in waiting_starts]
+    assert start_times[0] < SEARCH_END + WAIT_MARGIN + 1.0
+    assert np.all(np.diff(start_times) > 0)
+
+
+def test_no_waiting_start_is_chosen_when_every_start_is_too_near():
+    waiting_starts = find_all_waiting(rod_d_planner())
+    last_start = waiting_starts[-1].schedule.start_time
+
+    assert choose_waiting_start(waiting_starts, last_start) is None

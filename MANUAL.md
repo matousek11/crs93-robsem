@@ -70,6 +70,11 @@ Soft home, Release and Reset motors are blocked with the virtual robot, they nee
 6. At 4 cm above the plate the hoop follows the rotation for 1 s.
 7. Goes back up the rod to the synchronization point and then home.
 
+Puzzle D differs in steps 3 and 4, because the robot cannot follow its synchronization point, the hoop held level in a vertical plane, for long:
+
+3. The hoop stays home. Enter simulates runs for starts every 1 s in the next 60 s. A start goes when the hoop can stand at the synchronization point of that moment 2 s before it, the turning rod passes the standing hoop and its handle by at least 15 mm (`ROD_CLEARANCE` in `hoop_guide/collision.py`, the arm is not checked) and the whole run goes through. When the search has ended, the start with the joints farthest from their limits is picked among those the hoop still reaches in time.
+4. The hoop moves at once to the synchronization point of the start and stands there, the rod turns toward it. c while it stands returns it home, and so does an arrival after the start. Without a start a warning is shown and Enter searches again.
+
 Every step is aimed where the rod will be when the robot arrives: the time of the move at the joint speeds of `ctu_crs`, times `MOVE_TIME_FACTOR` for speeding up and slowing down, plus `MOVE_OVERHEAD`. The next step is sent when the robot stands still. The log has the expected and the real time, the handle angle and the joint angles of every step.
 
 To compare the simulation with the real run, the log also has:

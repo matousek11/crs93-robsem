@@ -22,6 +22,7 @@ from hoop_guide.puzzle_mode import SystemClock
 from hoop_guide.rods import STOP_HEIGHT
 from hoop_guide.rods import Puzzle
 from hoop_guide.run_schedule import BOTTOM_WAIT
+from hoop_guide.run_schedule import WAIT_MARGIN
 from hoop_guide.types import Homography
 from hoop_guide.types import Image
 from hoop_guide.types import JointConfig
@@ -744,3 +745,120 @@ def test_system_clock_sleeps_for_the_time():
     clock.sleep(0.01)
 
     assert clock.now() - start >= 0.01
+
+
+ROD_D_SYNC_HEIGHT = PLATE_HEIGHT + 0.155
+# Sync point of rod D in the plate frame, beyond its free end [m].
+ROD_D_SYNC_X = 0.085 + SYNC_DISTANCE
+
+
+def run_rod_d(**options):
+    return Run(**options).run(Puzzle.D)
+
+
+def test_rod_d_hoop_moves_once_to_the_start_and_stands_there():
+    run = run_rod_d(timed_keys=[(ENTER_TIME, Key.ENTER)])
+
+    (waiting_time, waiting_pose), (start_time, _) = run.motion.moves[:2]
+    assert waiting_time == pytest.approx(ENTER_TIME, abs=0.1)
+    assert start_time - waiting_time >= WAIT_MARGIN
+    plate = plate_pose_at(start_time)
+    expected_x = plate.x + math.cos(plate.heading) * ROD_D_SYNC_X
+    expected_y = plate.y + math.sin(plate.heading) * ROD_D_SYNC_X
+    np.testing.assert_allclose(
+        waiting_pose[:3, 3],
+        (expected_x, expected_y, ROD_D_SYNC_HEIGHT),
+        atol=2e-3,
+    )
+
+
+def test_rod_d_run_goes_down_to_the_stop_height_and_back_home():
+    run = run_rod_d(timed_keys=[(ENTER_TIME, Key.ENTER)])
+
+    heights = run.motion.heights()
+    assert min(heights) == pytest.approx(BOTTOM_HEIGHT)
+    assert heights[-1] == pytest.approx(ROD_D_SYNC_HEIGHT)
+    assert run.robot.home_count == 1
+    assert run.reporter.warnings == []
+
+
+def test_rod_d_stop_before_the_search_does_not_move():
+    run = run_rod_d(timed_keys=[(ENTER_TIME, Key.STOP)])
+
+    assert run.motion.moves == []
+    assert run.robot.home_count == 0
+
+
+def test_rod_d_stop_while_waiting_returns_home_without_going_down():
+    # The hoop stands at the waiting pose WAIT_MARGIN before the start.
+    run = run_rod_d(
+        timed_keys=[(ENTER_TIME, Key.ENTER), (ENTER_TIME + 1.0, Key.STOP)]
+    )
+
+    assert len(run.motion.moves) == 1
+    assert run.robot.home_count == 1
+    assert "Stopped, returning home." in run.reporter.infos
+
+
+def test_rod_d_without_a_start_stays_home_until_stopped():
+    run = run_rod_d(
+        timed_keys=[(ENTER_TIME, Key.ENTER), (ENTER_TIME + 3.0, Key.STOP)],
+        is_reachable=lambda pose, time: pose[2, 3] >= LOW_HEIGHT,
+    )
+
+    assert "No run down the rod goes through" in run.reporter.warnings[0]
+    assert run.motion.moves == []
+    assert run.robot.home_count == 0
+
+
+def test_rod_d_enter_searches_again_after_no_start():
+    def is_reachable(pose, time):
+        return pose[2, 3] >= LOW_HEIGHT or time > ENTER_TIME + 2.0
+
+    run = run_rod_d(
+        timed_keys=[(ENTER_TIME, Key.ENTER), (ENTER_TIME + 3.0, Key.ENTER)],
+        is_reachable=is_reachable,
+    )
+
+    assert len(run.reporter.warnings) == 1
+    assert min(run.motion.heights()) == pytest.approx(BOTTOM_HEIGHT)
+    assert run.robot.home_count == 1
+
+
+def test_rod_d_search_too_long_to_reach_the_start_does_not_move():
+    # Every choice of joints takes 0.1 s, the search outlasts its estimate.
+    run = run_rod_d(
+        timed_keys=[(ENTER_TIME, Key.ENTER), (ENTER_TIME + 1000.0, Key.STOP)],
+        choice_time=0.1,
+    )
+
+    assert "would not reach any start" in run.reporter.warnings[0]
+    assert run.motion.moves == []
+
+
+def test_rod_d_waiting_pose_out_of_reach_only_in_reality_does_not_move():
+    run = run_rod_d(
+        timed_keys=[(ENTER_TIME, Key.ENTER)],
+        is_reachable=lambda pose, time: False,
+        is_reachable_in_search=lambda pose, time: True,
+    )
+
+    assert "Waiting pose is out of reach" in run.reporter.warnings[0]
+    assert run.motion.moves == []
+    assert run.robot.home_count == 0
+
+
+def test_rod_d_arrival_after_the_start_returns_home_without_going_down():
+    class SlowFirstMove(FakeMotion):
+        def move_to_ik(self, hoop_pose):
+            super().move_to_ik(hoop_pose)
+            # The move to the waiting pose takes 100 s.
+            self._remaining_checks = round(100.0 / MOTION_POLL_PERIOD)
+
+    run = run_rod_d(
+        timed_keys=[(ENTER_TIME, Key.ENTER)], motion_class=SlowFirstMove
+    )
+
+    assert "after the start, returning home" in run.reporter.warnings[0]
+    assert len(run.motion.moves) == 1
+    assert run.robot.home_count == 1

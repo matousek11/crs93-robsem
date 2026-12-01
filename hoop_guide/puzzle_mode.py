@@ -24,9 +24,13 @@ from hoop_guide.run_check import get_hoop_offset
 from hoop_guide.run_check import get_plate_error
 from hoop_guide.run_schedule import BOTTOM_WAIT
 from hoop_guide.run_schedule import SEARCH_WINDOW
+from hoop_guide.run_schedule import WAITING_SEARCH_WINDOW
 from hoop_guide.run_schedule import RunPhase
 from hoop_guide.run_schedule import RunSchedule
+from hoop_guide.run_schedule import WaitingStart
+from hoop_guide.run_schedule import choose_waiting_start
 from hoop_guide.run_schedule import find_run_schedule
+from hoop_guide.run_schedule import find_waiting_run_schedules
 from hoop_guide.types import Homography
 from hoop_guide.types import JointConfig
 from hoop_guide.types import Pose
@@ -47,6 +51,9 @@ FRAME_POLL_PERIOD = 0.02
 
 MOTION_POLL_PERIOD = 0.02
 """Time between two questions whether the robot still moves [s]."""
+
+KEY_POLL_PERIOD = 0.02
+"""Time between two looks for a key press while the robot stands [s]."""
 
 # Measured on 2026-11-25: with tilts the search took up to 8.3 s on a
 # laptop, the lab computer was about twice slower.
@@ -171,6 +178,10 @@ class PuzzleMode:
     MOVE_TIME_FACTOR plus MOVE_OVERHEAD, and waits until the robot stands
     still.
 
+    The synchronization point of rod D cannot be followed for long. There
+    Enter searches for a start first and the hoop moves at once to where
+    the point is at the start and stands there, see _wait_at_the_start.
+
     The c key stops the run where it is before the hoop goes down. On the
     rod it and an unreachable point both turn the hoop back out of the rod,
     because the rotating rod would push a standing hoop. Going back out is
@@ -235,7 +246,12 @@ class PuzzleMode:
             self._table_motion = table_motion
             self._planned_sent_times = {}
             planner = RodPlanner(puzzle, table_motion, plate_height)
-            if not self._synchronize(planner):
+            is_started = (
+                self._wait_at_the_start(planner)
+                if puzzle is Puzzle.D
+                else self._synchronize(planner)
+            )
+            if not is_started:
                 return
             last_index = planner.point_count - 1
             reached_index = self._go_down(planner, last_index)
@@ -347,15 +363,105 @@ class PuzzleMode:
                 " Press Enter to search again, c to stop."
             )
             return None
+        self._accept_schedule(schedule, search_time)
+        remaining_time = schedule.start_time - self._clock.now()
+        self._info(f"Going down the rod in {remaining_time:.1f} s.")
+        return schedule.start_time
+
+    def _wait_at_the_start(self, planner: RodPlanner) -> bool:
+        """Waits standing at the start of the run, False if stopped.
+
+        For rod D. Enter searches for a start, see find_waiting_run_schedules.
+        The hoop then moves at once to where the synchronization point is at
+        the start and stands there until it. The c key while waiting, or an
+        arrival after the start, return the robot home.
+        """
+        self._info("Press Enter to search for a start, c to stop.")
+        waiting_start: WaitingStart | None = None
+        while waiting_start is None:
+            key = self._keyboard.poll_key()
+            if key is Key.STOP:
+                self._info("Stopped.")
+                return False
+            if key is Key.ENTER:
+                waiting_start = self._find_waiting_start(planner)
+            self._clock.sleep(KEY_POLL_PERIOD)
+        try:
+            self._motion.move_to_ik(waiting_start.hoop_pose)
+        except NoJointConfigError as error:
+            self._warn(f"Waiting pose is out of reach: {error}")
+            return False
+        self._hoop_turn = waiting_start.hoop_turn
+        while self._motion.is_in_motion():
+            self._clock.sleep(MOTION_POLL_PERIOD)
+        start_time = waiting_start.schedule.start_time
+        if self._clock.now() > start_time:
+            self._warn(
+                f"The hoop reached the waiting pose"
+                f" {self._clock.now() - start_time:.1f} s after the start,"
+                " returning home."
+            )
+            self._robot.soft_home()
+            return False
+        while self._clock.now() < start_time:
+            if self._keyboard.poll_key() is Key.STOP:
+                self._info("Stopped, returning home.")
+                self._robot.soft_home()
+                return False
+            self._clock.sleep(KEY_POLL_PERIOD)
+        return True
+
+    def _find_waiting_start(self, planner: RodPlanner) -> WaitingStart | None:
+        """Searches for a start of rod D, None when there is none in time.
+
+        The start is chosen when the search has ended, of the starts the
+        hoop can still reach, see choose_waiting_start.
+        """
+        search_start = self._clock.now()
+        waiting_starts = find_waiting_run_schedules(
+            planner,
+            self._motion,
+            self._motion.get_joint_angles(),
+            self._hoop_turn,
+            now=search_start,
+        )
+        search_time = self._clock.now() - search_start
+        if not waiting_starts:
+            self._warn(
+                "No run down the rod goes through within"
+                f" {WAITING_SEARCH_WINDOW:.0f} s. Press Enter to search again,"
+                " c to stop."
+            )
+            return None
+        waiting_start = choose_waiting_start(waiting_starts, self._clock.now())
+        if waiting_start is None:
+            self._warn(
+                f"The search took {search_time:.1f} s, the hoop would not"
+                " reach any start it found in time. Press Enter to search"
+                " again, c to stop."
+            )
+            return None
+        self._accept_schedule(waiting_start.schedule, search_time)
+        remaining_time = waiting_start.schedule.start_time - self._clock.now()
+        self._info(
+            "Moving to the start, going down the rod in"
+            f" {remaining_time:.1f} s. Press c to stop and return home."
+        )
+        return waiting_start
+
+    def _accept_schedule(
+        self, schedule: RunSchedule, search_time: float
+    ) -> None:
+        """Logs the simulated steps and keeps their send times.
+
+        The real steps on the rod are compared with them, see _log_check.
+        """
         self._log_schedule(schedule, search_time)
         self._planned_sent_times = {}
         for step in schedule.steps:
             self._planned_sent_times.setdefault(
                 (step.phase, step.index), step.sent_time
             )
-        remaining_time = schedule.start_time - self._clock.now()
-        self._info(f"Going down the rod in {remaining_time:.1f} s.")
-        return schedule.start_time
 
     def _log_schedule(self, schedule: RunSchedule, search_time: float) -> None:
         """Writes the simulated steps of a run to the log."""

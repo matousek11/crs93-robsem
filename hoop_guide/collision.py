@@ -1,10 +1,11 @@
-"""Check that the robot with the hoop stays above the table."""
+"""Check that the robot with the hoop stays above the table and off the rod."""
 
 import math
 from typing import Protocol
 
 import numpy as np
 
+from hoop_guide.models.hoop_mount import GRIP_TO_HOOP_CENTER
 from hoop_guide.models.hoop_mount import HOOP_INNER_RADIUS
 from hoop_guide.models.hoop_mount import HOOP_RING_WIDTH
 from hoop_guide.models.hoop_mount import HOOP_THICKNESS
@@ -27,6 +28,10 @@ FLANGE_RADIUS = 0.03
 
 HOOP_OUTER_RADIUS = HOOP_INNER_RADIUS + HOOP_RING_WIDTH
 """Radius of the outer edge of the hoop [m]."""
+
+ROD_CLEARANCE = 0.015
+"""Least distance of the rod centerline from the ring and the handle of the
+hoop: half the width of the rod and a margin [m]."""
 
 
 class LinkPoints(Protocol):
@@ -70,6 +75,37 @@ class CollisionCheck:
             get_lowest_hoop_height(hoop_pose),
         )
         return lowest_height >= MIN_HEIGHT
+
+
+def is_clear_of_rod(hoop_pose: Pose, rod_points: Points3D) -> bool:
+    """Returns True when no rod point is within ROD_CLEARANCE of the hoop.
+
+    The ring is HOOP_INNER_RADIUS to HOOP_OUTER_RADIUS about the hoop z axis
+    and HOOP_THICKNESS along it, a point in its hole is clear. The handle is
+    the hoop x axis from the hole to the grip, GRIP_TO_HOOP_CENTER from the
+    center. The robot arm is not checked. Neighbouring rod points must be
+    less than twice ROD_CLEARANCE apart, so the rod cannot pass between
+    them.
+
+    Args:
+        hoop_pose: Pose of the hoop in the robot frame.
+        rod_points: Points of the rod centerline, shape (N, 3) in the robot
+            frame [m].
+    """
+    in_hoop_frame = (rod_points - hoop_pose[:3, 3]) @ hoop_pose[:3, :3]
+    along_handle, across_handle, along_axis = in_hoop_frame.T
+    distance_from_axis = np.hypot(along_handle, across_handle)
+    is_at_ring = (
+        (np.abs(along_axis) < HOOP_THICKNESS / 2 + ROD_CLEARANCE)
+        & (distance_from_axis > HOOP_INNER_RADIUS - ROD_CLEARANCE)
+        & (distance_from_axis < HOOP_OUTER_RADIUS + ROD_CLEARANCE)
+    )
+    is_at_handle = (
+        (along_handle > HOOP_INNER_RADIUS)
+        & (along_handle < GRIP_TO_HOOP_CENTER + ROD_CLEARANCE)
+        & (np.hypot(across_handle, along_axis) < ROD_CLEARANCE)
+    )
+    return not bool(np.any(is_at_ring | is_at_handle))
 
 
 def get_lowest_hoop_height(hoop_pose: Pose) -> float:
