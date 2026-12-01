@@ -3,6 +3,7 @@
 import dataclasses
 import functools
 import math
+import logging
 from collections.abc import Iterator
 from typing import Protocol
 
@@ -11,6 +12,8 @@ from numpy.typing import NDArray
 
 from hoop_guide import control
 from hoop_guide.collision import CollisionCheck
+from hoop_guide.collision import CollisionModelNotReady
+from hoop_guide.collision import CollisionWorld
 from hoop_guide.estimation import TableMotion
 from hoop_guide.hardware.interfaces import JointMotion
 from hoop_guide.models.hoop_mount import FLANGE_TO_HOOP
@@ -26,6 +29,8 @@ from hoop_guide.types import PlateDirections3D
 from hoop_guide.types import PlatePoints3D
 from hoop_guide.types import Points3D
 from hoop_guide.types import Pose
+
+logger = logging.getLogger(__name__)
 
 PATH_STEP = 0.015
 """Distance between neighbouring points of the hoop path [m].
@@ -86,6 +91,10 @@ _MIN_HANDLE_LENGTH = 1e-9
 
 class NoJointConfigError(RuntimeError):
     """Raised when no joint configuration is left to reach a pose."""
+
+
+class CollisionSetupError(NoJointConfigError):
+    """Raised when the model or the plate/rod position is unavailable."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -193,6 +202,12 @@ class Planning:
         self.robot: JointMotion = robot
         self.hoop_mount: HoopMount = HoopMount(FLANGE_TO_HOOP)
         self.collision_check: CollisionCheck = CollisionCheck(robot)
+        self._collision_world: CollisionWorld | None = None
+
+    def set_collision_world(self, world: CollisionWorld) -> None:
+        """Sets plate/rod placement for subsequent candidate path checks."""
+        self._collision_world = world
+
 
     def move_to_ik(self, hoop_pose: Pose) -> None:
         """Starts a move that puts the hoop into the pose.
@@ -252,26 +267,48 @@ class Planning:
         flange_pose = self.hoop_mount.to_flange_pose(hoop_pose)
         possible_configs = self.robot.get_ik_options(flange_pose)
 
-        # 2. cut-off configurations beyond the joint limits and below the
-        # table, see CollisionCheck
-        # TODO: cut-off configurations that hit the rod too
-        possible_configs = [
-            config
-            for config in possible_configs
-            if self.robot.is_in_limits(config)
-            and self.collision_check.is_free(config, hoop_pose)
-        ]
+        # 2. Only keep configurations whose whole sampled approach is clear.
+        # Do not silently downgrade real motion to a table-only check.
+        if self._collision_world is None and getattr(self.robot, "is_real", False):
+            raise CollisionSetupError(
+                "Plate pose, height and puzzle are not set for collision "
+                "checking. No robot command was sent."
+            )
+        safe_configs: list[JointConfig] = []
+        rejected: list[str] = []
+        for config in possible_configs:
+            if not self.robot.is_in_limits(config):
+                rejected.append("joint limits")
+                continue
+            if self._collision_world is None:
+                # Virtual / legacy code has no plate placement. This does NOT
+                # constitute clearance against the physical plate or rod.
+                if not self.collision_check.is_free(config, hoop_pose):
+                    rejected.append("legacy height check")
+                    continue
+            else:
+                try:
+                    reason = self.collision_check.transition_collision(
+                        joint_angles, config, self._collision_world
+                    )
+                except CollisionModelNotReady as error:
+                    raise CollisionSetupError(str(error)) from error
+                if reason is not None:
+                    rejected.append(reason)
+                    logger.warning("IK candidate rejected: %s", reason)
+                    continue
+            safe_configs.append(config)
 
-        # 3. stop when no config remained
-        if len(possible_configs) == 0:
+        if not safe_configs:
+            description = "; ".join(dict.fromkeys(rejected)) or "no IK solution"
             raise NoJointConfigError(
-                "No joint configuration reaches the hoop pose."
+                f"No collision-free joint configuration: {description}."
             )
 
         # 4. find the configuration with the smallest average change per joint
         curr_config = joint_angles
         avg_change = []
-        for possible_config in possible_configs:
+        for possible_config in safe_configs:
             new_conf_change_sum = 0.0
             for new_joint, curr_joint in zip(
                 possible_config, curr_config, strict=True
@@ -280,7 +317,7 @@ class Planning:
 
             avg_change.append(new_conf_change_sum / len(curr_config))
 
-        return possible_configs[avg_change.index(min(avg_change))]
+        return safe_configs[avg_change.index(min(avg_change))]
 
     def get_hoop_pose(self) -> Pose:
         """Returns the hoop pose computed from the measured joint angles."""
@@ -332,6 +369,19 @@ class RodPlanner:
         sync_point = points[0] - SYNC_DISTANCE * tangents[0]
         self._points = PlatePoints3D(np.vstack([sync_point, points]))
         self._tangents = PlateDirections3D(np.vstack([tangents[0], tangents]))
+
+    def collision_world_at(
+        self, arrival_time: float, start_time: float | None = None
+    ) -> CollisionWorld:
+        """Returns the rod and plate prediction for a candidate move."""
+        return CollisionWorld(
+            plate=self._table_motion.predict(arrival_time),
+            plate_top_z=self._plate_height,
+            puzzle=self._puzzle,
+            motion=self._table_motion if start_time is not None else None,
+            start_time=start_time,
+            end_time=arrival_time if start_time is not None else None,
+        )
 
     @property
     def point_count(self) -> int:
@@ -527,6 +577,7 @@ def plan_step(  # noqa: PLR0913
             joint_angles,
             previous_turn=hoop_turn,
             can_flip=can_flip,
+            move_start_time=sent_time,
         )
         move_time = control.get_move_time(
             joint_angles, target_angles, kinematics.joint_speeds
@@ -552,6 +603,7 @@ def choose_hoop_turn(  # noqa: PLR0913
     *,
     previous_turn: HoopTurn,
     can_flip: bool = False,
+    move_start_time: float | None = None,
 ) -> tuple[HoopTurn, JointConfig]:
     """Returns the hoop turn nearest to the previous one that goes.
 
@@ -583,6 +635,10 @@ def choose_hoop_turn(  # noqa: PLR0913
         ValueError: The planner cannot give a pose for the point.
     """
     hoop_pose = planner.get_hoop_pose(time, index)
+    if isinstance(kinematics, Planning):
+        kinematics.set_collision_world(
+            planner.collision_world_at(time, move_start_time)
+        )
     last_error: Exception | None = None
     for hoop_turn in _nearest_turns_first(previous_turn):
         try:
@@ -592,6 +648,8 @@ def choose_hoop_turn(  # noqa: PLR0913
             check_wrist_bend(target_angles)
             if not can_flip:
                 check_joint_step(joint_angles, target_angles)
+        except CollisionSetupError:
+            raise
         except (NoJointConfigError, JointFlipError) as error:
             last_error = error
             continue

@@ -12,6 +12,7 @@ from hoop_guide.keyboard import Key
 from hoop_guide.planning import HoopTurn
 from hoop_guide.planning import Kinematics
 from hoop_guide.planning import NoJointConfigError
+from hoop_guide.planning import Planning
 from hoop_guide.planning import RodPlanner
 from hoop_guide.planning import plan_step
 from hoop_guide.plate import PLATE_HEIGHT
@@ -387,6 +388,12 @@ class PuzzleMode:
                 waiting_start = self._find_waiting_start(planner)
             self._clock.sleep(KEY_POLL_PERIOD)
         try:
+            if isinstance(self._motion, Planning):
+                self._motion.set_collision_world(
+                    planner.collision_world_at(
+                        waiting_start.schedule.start_time, self._clock.now()
+                    )
+                )
             self._motion.move_to_ik(waiting_start.hoop_pose)
         except NoJointConfigError as error:
             self._warn(f"Waiting pose is out of reach: {error}")
@@ -560,6 +567,10 @@ class PuzzleMode:
             can_flip=can_flip,
         )
         self._hoop_turn = step.hoop_turn
+        if isinstance(self._motion, Planning):
+            self._motion.set_collision_world(
+                planner.collision_world_at(step.arrival_time, self._clock.now())
+            )
         self._motion.move_to_ik(step.hoop_pose)
         while self._motion.is_in_motion():
             self._clock.sleep(MOTION_POLL_PERIOD)

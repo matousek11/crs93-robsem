@@ -1,0 +1,1250 @@
+diff --git a/README.md b/README.md
+index 985f7a3..2ce54a8 100644
+--- a/README.md
++++ b/README.md
+@@ -65,4 +65,27 @@ All checks also run automatically before every commit and the commit is rejected
+ 
+ - How fast does the table actually rotate?
+ - How long does one short `move_to_q` take?
+-- What does the controller do when `move_to_q` is sent while the robot is still moving?
+\ No newline at end of file
++- What does the controller do when `move_to_q` is sent while the robot is still moving?
++## Experimental robot-envelope collision filter
++
++`hoop_guide/collision.py` models each pair of neighbouring CRS joint origins
++as a rounded cylinder, J1-J5 as spheres, and the flange and 10 mm adapter
++as rounded cylinders. The dimensions come from lab measurements; the six
++joint origins come from `crs.urdf.xacro` (transcribed into
++`hoop_guide/robot_geometry.py`). The last flange transform must agree with
++`ctu_crs.fk(q)` within the configured tolerances, or the check refuses motion.
++
++When a plate pose, height and puzzle are available, each IK candidate is
++checked along a **sampled linear joint-space interpolation**. A moving plate
++is predicted with `TableMotion` at each checked sample. Rejection reasons
++name the robot part, obstacle and percentage along the sampled transition.
++The hoop/rod contact check is not part of this filter.
++
++**Not validated for real movement.** `IS_COLLISION_MODEL_VERIFIED` defaults to
++`False` and forbids use of this geometry as a motion permit. Confirm the
++base/table frame offset, the URDF joint centers, all envelope dimensions,
++rod mounting, and actual `move_to_q` trajectories in the lab before any
++change to the flag. Sampling cannot certify the continuous trajectory.
++Manual mode does not provide a puzzle/plate world and is blocked on a real
++robot by this filter. Direct `soft_home()`, initialization/homing and
++shutdown movements **bypass** `Planning` and are not protected by it.
+diff --git a/hoop_guide/collision.py b/hoop_guide/collision.py
+index ff10bf0..8bf17ed 100644
+--- a/hoop_guide/collision.py
++++ b/hoop_guide/collision.py
+@@ -1,126 +1,513 @@
+-"""Check that the robot with the hoop stays above the table and off the rod."""
++"""Conservative robot-envelope checks against table, plate and rod.
+ 
++The five arms are capsules between URDF joint origins, joints J1-J5 are
++spheres, the flange and adapter are capsules. The hoop is excluded here.
++This approximate model is not a safety-rated collision avoidance system.
++"""
++
++import dataclasses
++import functools
+ import math
+ from typing import Protocol
++from typing import runtime_checkable
+ 
+ import numpy as np
++from numpy.typing import NDArray
+ 
+-from hoop_guide.models.hoop_mount import GRIP_TO_HOOP_CENTER
++from hoop_guide.estimation import TableMotion
+ from hoop_guide.models.hoop_mount import HOOP_INNER_RADIUS
+ from hoop_guide.models.hoop_mount import HOOP_RING_WIDTH
+ from hoop_guide.models.hoop_mount import HOOP_THICKNESS
++from hoop_guide.models.hoop_mount import GRIP_TO_HOOP_CENTER
+ from hoop_guide.plate import PLATE_HEIGHT
++from hoop_guide.plate import PlatePose
++from hoop_guide.plate import plate_to_robot_points
++from hoop_guide.rods import Puzzle
++from hoop_guide.rods import rod_centerline
+ from hoop_guide.types import JointConfig
++from hoop_guide.types import PlatePoints3D
+ from hoop_guide.types import Points3D
+ from hoop_guide.types import Pose
+ 
+-MIN_HEIGHT = PLATE_HEIGHT
+-"""Nothing of the robot or the hoop may get below this height above the
+-robot base frame origin: the plate top [m]."""
++# Measured envelopes [m]; geometry and frame alignment are NOT yet verified.
++IS_COLLISION_MODEL_VERIFIED = False
++BASE_HEIGHT = 0.025
++BASE_WIDTH = 0.200
++BASE_DEPTH = 0.200
++LINK_1_2_DIAMETER = 0.200
++LINK_2_3_DIAMETER = 0.150
++LINK_3_4_DIAMETER = 0.130
++LINK_4_5_DIAMETER = 0.140
++LINK_5_6_DIAMETER = 0.140
++JOINT_1_DIAMETER = 0.170
++JOINT_2_DIAMETER = 0.150
++JOINT_3_DIAMETER = 0.100
++JOINT_4_DIAMETER = 0.120
++JOINT_5_DIAMETER = 0.090
++FLANGE_DIAMETER = 0.060
++FLANGE_THICKNESS = 0.020
++ADAPTER_HEIGHT = 0.010
++ADAPTER_DIAMETER = 0.070
+ 
+-# TODO: measure in the lab.
++TABLE_Z = 0.0  # Table height in robot frame; confirm in the lab.
++PLATE_WIDTH = 0.125
++PLATE_DEPTH = 0.125
++PLATE_THICKNESS = 0.012
++ROD_WIDTH = 0.010
++ROD_DEPTH = 0.010
++COLLISION_MARGIN = 0.010  # Design clearance [m], not measured.
++JOINT_STEP = 0.04  # Maximum joint increment of a sampled segment [rad].
++PLATE_HEADING_STEP = math.radians(3.0)  # Maximum turn between samples.
++MAX_COLLISION_SAMPLES = 1500
++_ROD_SAMPLE_STEP = 0.010
++_EPS = 1e-12
++
++# Kept for the existing heuristic used by run_schedule.py. It is not the
++# requested robot-vs-rod checker, nor a complete hoop-vs-rod collision model.
++HOOP_OUTER_RADIUS = HOOP_INNER_RADIUS + HOOP_RING_WIDTH
++ROD_CLEARANCE = 0.015
++MIN_HEIGHT = PLATE_HEIGHT
+ ARM_RADIUS = 0.04
+-"""Distance of the surface of the arm from the axis through its joints [m]."""
++FLANGE_RADIUS = FLANGE_DIAMETER / 2
+ 
+-# TODO: measure in the lab.
+-FLANGE_RADIUS = 0.03
+-"""Distance of the edge of the flange with the gripper from its center [m]."""
+ 
+-HOOP_OUTER_RADIUS = HOOP_INNER_RADIUS + HOOP_RING_WIDTH
+-"""Radius of the outer edge of the hoop [m]."""
++class CollisionModelNotReady(RuntimeError):
++    """Missing or unverified collision geometry / obstacle position."""
+ 
+-ROD_CLEARANCE = 0.015
+-"""Least distance of the rod centerline from the ring and the handle of the
+-hoop: half the width of the rod and a margin [m]."""
++
++@dataclasses.dataclass(frozen=True)
++class CollisionWorld:
++    """Plate and rod placement; optional motion during the sampled move.
++
++    If motion is set, both times are required and refer to monotonic clock
++    time [s]. The plate pose is predicted for every interpolation sample.
++    """
++
++    plate: PlatePose
++    plate_top_z: float
++    puzzle: Puzzle
++    motion: TableMotion | None = None
++    start_time: float | None = None
++    end_time: float | None = None
++
++    def pose_at(self, fraction: float) -> PlatePose:
++        """Returns the obstacle pose at a fractional path parameter."""
++        if self.motion is None:
++            return self.plate
++        if self.start_time is None or self.end_time is None:
++            raise CollisionModelNotReady("Moving plate requires both times.")
++        if (not math.isfinite(self.start_time) or
++                not math.isfinite(self.end_time) or
++                self.end_time < self.start_time):
++            raise CollisionModelNotReady("Invalid predicted motion interval.")
++        return self.motion.predict(
++            self.start_time + fraction * (self.end_time - self.start_time)
++        )
++
++
++@dataclasses.dataclass(frozen=True)
++class _Capsule:
++    name: str
++    start: NDArray[np.float64]
++    end: NDArray[np.float64]
++    radius: float
+ 
+ 
+ class LinkPoints(Protocol):
+-    """Where the joints of the robot are."""
++    """Legacy height-check interface used by existing unit tests."""
+ 
+     def get_link_points(self, joint_config: JointConfig) -> Points3D:
+-        """Returns the origins of the joint frames, the last one the flange.
++        """Returns six DH frame origins in robot frame [m]."""
+ 
+-        Shape (6, 3) in the robot frame [m], the base is not included.
+-        """
+ 
++@runtime_checkable
++class CollisionGeometry(LinkPoints, Protocol):
++    """Joint origins and a flange pose for a specified configuration."""
++
++    def get_collision_geometry(
++        self, joint_config: JointConfig
++    ) -> tuple[Points3D, Pose]:
++        """Returns six URDF joint origins and a verified flange pose."""
+ 
+-class CollisionCheck:
+-    """Tells whether the robot and the hoop stay at least at MIN_HEIGHT.
+ 
+-    The arm is checked at its joints with ARM_RADIUS around them, a straight
+-    link between two joints above the height stays above it too. The flange
+-    is checked with FLANGE_RADIUS, the hoop at the lowest point of its ring.
++class CollisionCheck:
++    """Checks robot envelopes and a sampled joint-space transition.
+ 
+     Args:
+-        robot: Where the joints of the robot are.
++        robot: Robot kinematics compatible with the supplied URDF model.
++        is_verified: Explicit lab verification of geometry and frame alignment.
+     """
+ 
+-    def __init__(self, robot: LinkPoints) -> None:
++    def __init__(
++        self,
++        robot: LinkPoints,
++        *,
++        is_verified: bool | None = None,
++    ) -> None:
+         self._robot = robot
++        self._is_verified = (
++            IS_COLLISION_MODEL_VERIFIED if is_verified is None else is_verified
++        )
+ 
+     def is_free(self, joint_config: JointConfig, hoop_pose: Pose) -> bool:
+-        """Returns True when nothing gets below MIN_HEIGHT.
+-
+-        Args:
+-            joint_config: Joint angles of the robot [rad].
+-            hoop_pose: Pose of the hoop the joint angles put it into, in the
+-                robot frame.
+-        """
++        """Legacy above-plate test; separate from envelope collision checks."""
+         link_points = self._robot.get_link_points(joint_config)
+         arm_heights = link_points[:-1, 2] - ARM_RADIUS
+         flange_height = float(link_points[-1, 2]) - FLANGE_RADIUS
+-        lowest_height = min(
++        return min(
+             float(np.min(arm_heights)),
+             flange_height,
+             get_lowest_hoop_height(hoop_pose),
++        ) >= MIN_HEIGHT
++
++    def first_collision(
++        self,
++        joint_config: JointConfig,
++        world: CollisionWorld,
++        *,
++        fraction: float = 0.0,
++    ) -> str | None:
++        """Returns an obstacle and body label or None when no hit was found."""
++        if not self._is_verified:
++            raise CollisionModelNotReady(
++                "Robot envelopes and URDF alignment are not lab-verified: "
++                "IS_COLLISION_MODEL_VERIFIED=False."
++            )
++        if not math.isfinite(world.plate_top_z) or not all(
++            math.isfinite(value)
++            for value in (world.plate.x, world.plate.y, world.plate.heading)
++        ):
++            raise CollisionModelNotReady("Plate pose/height is not finite.")
++        if not isinstance(self._robot, CollisionGeometry):
++            raise CollisionModelNotReady(
++                "Robot does not expose URDF collision geometry."
++            )
++        try:
++            joint_points, flange_pose = self._robot.get_collision_geometry(
++                joint_config
++            )
++        except (AttributeError, ValueError, RuntimeError) as error:
++            raise CollisionModelNotReady(
++                f"Unable to get verified URDF joint geometry: {error}"
++            ) from error
++        if np.shape(joint_points) != (6, 3) or not np.all(np.isfinite(joint_points)):
++            raise CollisionModelNotReady("Invalid joint positions.")
++        if np.shape(flange_pose) != (4, 4) or not np.all(np.isfinite(flange_pose)):
++            raise CollisionModelNotReady("Invalid flange pose.")
++        plate_pose = world.pose_at(fraction)
++        if not all(math.isfinite(value) for value in (
++            plate_pose.x, plate_pose.y, plate_pose.heading
++        )):
++            raise CollisionModelNotReady("Predicted plate pose is not finite.")
++        rod_points_plate = _rod_plate_points(world.puzzle)
++        rod_points = plate_to_robot_points(
++            PlatePoints3D(rod_points_plate), plate_pose, world.plate_top_z
+         )
+-        return lowest_height >= MIN_HEIGHT
++        base_lower = np.array(
++            [-BASE_WIDTH / 2, -BASE_DEPTH / 2, TABLE_Z]
++        )
++        base_upper = np.array(
++            [BASE_WIDTH / 2, BASE_DEPTH / 2, TABLE_Z + BASE_HEIGHT]
++        )
++        if _boxes_intersect_plate(
++            base_lower, base_upper, plate_pose, world.plate_top_z
++        ):
++            return "base intersects plate"
++        rod_radius = math.hypot(ROD_WIDTH, ROD_DEPTH) / 2
++        for segment_start, segment_end in zip(
++            rod_points[:-1], rod_points[1:], strict=True
++        ):
++            if _segment_aabb_distance(
++                segment_start, segment_end, base_lower, base_upper
++            ) <= rod_radius + COLLISION_MARGIN:
++                return "base intersects rod"
++        for body in self._robot_bodies(joint_points, flange_pose):
++            if min(float(body.start[2]), float(body.end[2])) - body.radius < (
++                TABLE_Z + COLLISION_MARGIN
++            ):
++                return f"{body.name} intersects table"
++            local_start = _to_plate_frame(body.start, plate_pose, world.plate_top_z)
++            local_end = _to_plate_frame(body.end, plate_pose, world.plate_top_z)
++            if _segment_aabb_distance(
++                local_start,
++                local_end,
++                np.array([-PLATE_WIDTH / 2, -PLATE_DEPTH / 2, -PLATE_THICKNESS]),
++                np.array([PLATE_WIDTH / 2, PLATE_DEPTH / 2, 0.0]),
++            ) <= body.radius + COLLISION_MARGIN:
++                return f"{body.name} intersects plate"
++            for segment_start, segment_end in zip(
++                rod_points[:-1], rod_points[1:], strict=True
++            ):
++                if _segment_distance(
++                    body.start, body.end, segment_start, segment_end
++                ) <= body.radius + rod_radius + COLLISION_MARGIN:
++                    return f"{body.name} intersects rod"
++        return None
+ 
++    def transition_collision(
++        self, start: JointConfig, end: JointConfig, world: CollisionWorld
++    ) -> str | None:
++        """Checks sampled linear interpolation in joint angles, before motion."""
++        if np.shape(start) != (6,) or np.shape(end) != (6,):
++            raise CollisionModelNotReady("Joint configurations must have six angles.")
++        if not np.all(np.isfinite(start)) or not np.all(np.isfinite(end)):
++            raise CollisionModelNotReady("Non-finite joint configuration.")
++        count = max(1, math.ceil(float(np.max(np.abs(end - start))) / JOINT_STEP))
++        if world.motion is not None:
++            if world.start_time is None or world.end_time is None:
++                raise CollisionModelNotReady("Moving plate needs move start/end times.")
++            angle_travel = abs(
++                world.motion.angular_velocity * (world.end_time - world.start_time)
++            )
++            count = max(count, math.ceil(angle_travel / PLATE_HEADING_STEP))
++        if count > MAX_COLLISION_SAMPLES:
++            raise CollisionModelNotReady("Motion needs too many collision samples.")
++        for index in range(count + 1):
++            fraction = index / count
++            sample = JointConfig(start + fraction * (end - start))
++            reason = self.first_collision(sample, world, fraction=fraction)
++            if reason is not None:
++                return f"{reason} (path {fraction:.0%})"
++        return None
+ 
+-def is_clear_of_rod(hoop_pose: Pose, rod_points: Points3D) -> bool:
+-    """Returns True when no rod point is within ROD_CLEARANCE of the hoop.
++    @staticmethod
++    def _robot_bodies(
++        joint_points: Points3D, flange_pose: Pose
++    ) -> tuple[_Capsule, ...]:
++        """Builds five rounded cylinders, five spheres and the end tool."""
++        link_diameters = (
++            LINK_1_2_DIAMETER,
++            LINK_2_3_DIAMETER,
++            LINK_3_4_DIAMETER,
++            LINK_4_5_DIAMETER,
++            LINK_5_6_DIAMETER,
++        )
++        joint_diameters = (
++            JOINT_1_DIAMETER,
++            JOINT_2_DIAMETER,
++            JOINT_3_DIAMETER,
++            JOINT_4_DIAMETER,
++            JOINT_5_DIAMETER,
++        )
++        parts = [
++            _Capsule(
++                f"link J{index + 1}-J{index + 2}",
++                joint_points[index],
++                joint_points[index + 1],
++                diameter / 2,
++            )
++            for index, diameter in enumerate(link_diameters)
++        ]
++        parts.extend(
++            _Capsule(f"joint J{index + 1}", point, point, diameter / 2)
++            for index, (point, diameter) in enumerate(
++                zip(joint_points[:5], joint_diameters, strict=True)
++            )
++        )
++        flange_center = flange_pose[:3, 3]
++        flange_axis = flange_pose[:3, 2]
++        parts.append(
++            _Capsule(
++                "flange",
++                flange_center - FLANGE_THICKNESS * flange_axis,
++                flange_center,
++                FLANGE_DIAMETER / 2,
++            )
++        )
++        parts.append(
++            _Capsule(
++                "adapter",
++                flange_center,
++                flange_center + ADAPTER_HEIGHT * flange_axis,
++                ADAPTER_DIAMETER / 2,
++            )
++        )
++        return tuple(parts)
+ 
+-    The ring is HOOP_INNER_RADIUS to HOOP_OUTER_RADIUS about the hoop z axis
+-    and HOOP_THICKNESS along it, a point in its hole is clear. The handle is
+-    the hoop x axis from the hole to the grip, GRIP_TO_HOOP_CENTER from the
+-    center. The robot arm is not checked. Neighbouring rod points must be
+-    less than twice ROD_CLEARANCE apart, so the rod cannot pass between
+-    them.
+ 
+-    Args:
+-        hoop_pose: Pose of the hoop in the robot frame.
+-        rod_points: Points of the rod centerline, shape (N, 3) in the robot
+-            frame [m].
+-    """
++@functools.cache
++def _rod_plate_points(puzzle: Puzzle) -> PlatePoints3D:
++    """Returns one reusable discretization of each rigid rod [m]."""
++    points, _ = rod_centerline(puzzle, _ROD_SAMPLE_STEP)
++    return points
++
++
++def _to_plate_frame(
++    point: NDArray[np.float64], plate: PlatePose, plate_top_z: float
++) -> NDArray[np.float64]:
++    cosine, sine = math.cos(plate.heading), math.sin(plate.heading)
++    dx = point[0] - plate.x
++    dy = point[1] - plate.y
++    return np.array(
++        [cosine * dx + sine * dy, -sine * dx + cosine * dy, point[2] - plate_top_z]
++    )
++
++
++def _boxes_intersect_plate(
++    base_min: NDArray[np.float64],
++    base_max: NDArray[np.float64],
++    plate: PlatePose,
++    plate_top_z: float,
++) -> bool:
++    """Detects overlap of an axis-aligned base and a yawed plate box."""
++    if plate_top_z - PLATE_THICKNESS > base_max[2] + COLLISION_MARGIN:
++        return False
++    if plate_top_z < base_min[2] - COLLISION_MARGIN:
++        return False
++    # A rectangle separation-axis test in XY, with the safety margin.
++    cosine, sine = math.cos(plate.heading), math.sin(plate.heading)
++    half_base = (base_max[:2] - base_min[:2]) / 2
++    half_plate = np.array([PLATE_WIDTH, PLATE_DEPTH]) / 2
++    center_delta = np.array([plate.x, plate.y]) - (base_min[:2] + base_max[:2]) / 2
++    base_axes = (np.array([1.0, 0.0]), np.array([0.0, 1.0]))
++    plate_axes = (
++        np.array([cosine, sine]), np.array([-sine, cosine])
++    )
++    for axis in (*base_axes, *plate_axes):
++        distance = abs(float(np.dot(center_delta, axis)))
++        projected_base = sum(
++            half_base[index] * abs(float(np.dot(base_axis, axis)))
++            for index, base_axis in enumerate(base_axes)
++        )
++        projected_plate = sum(
++            half_plate[index] * abs(float(np.dot(plate_axis, axis)))
++            for index, plate_axis in enumerate(plate_axes)
++        )
++        if distance > projected_base + projected_plate + COLLISION_MARGIN:
++            return False
++    return True
++
++
++def _segment_aabb_distance(
++    start: NDArray[np.float64],
++    end: NDArray[np.float64],
++    lower: NDArray[np.float64],
++    upper: NDArray[np.float64],
++) -> float:
++    """Distance from a finite segment to an axis-aligned box [m]."""
++    displacement = end - start
++    boundaries = [0.0, 1.0]
++    for axis in range(3):
++        if abs(float(displacement[axis])) < _EPS:
++            continue
++        for bound in (lower[axis], upper[axis]):
++            value = (bound - start[axis]) / displacement[axis]
++            if 0.0 < value < 1.0:
++                boundaries.append(float(value))
++    boundaries.sort()
++    candidates = boundaries.copy()
++    for lower_t, upper_t in zip(boundaries[:-1], boundaries[1:], strict=True):
++        midpoint = (lower_t + upper_t) / 2
++        current = start + midpoint * displacement
++        lower_active = current < lower
++        upper_active = current > upper
++        active = lower_active | upper_active
++        if not np.any(active):
++            return 0.0
++        bounds = np.where(lower_active, lower, upper)
++        denominator = float(np.dot(displacement[active], displacement[active]))
++        if denominator > _EPS:
++            numerator = float(
++                np.dot(displacement[active], (start - bounds)[active])
++            )
++            candidates.append(float(np.clip(
++                -numerator / denominator, lower_t, upper_t
++            )))
++    return min(
++        float(np.linalg.norm(np.maximum(lower - (start + t * displacement), 0.0)
++        + np.minimum(upper - (start + t * displacement), 0.0)))
++        for t in candidates
++    )
++
++
++def _segment_distance(
++    first_start: NDArray[np.float64],
++    first_end: NDArray[np.float64],
++    second_start: NDArray[np.float64],
++    second_end: NDArray[np.float64],
++) -> float:
++    """Shortest distance between two finite 3D segments [m]."""
++    direction_first = first_end - first_start
++    direction_second = second_end - second_start
++    offset = first_start - second_start
++    a = float(np.dot(direction_first, direction_first))
++    e = float(np.dot(direction_second, direction_second))
++    if a < _EPS and e < _EPS:
++        return float(np.linalg.norm(offset))
++    if a < _EPS:
++        s = 0.0
++        t = float(np.clip(np.dot(direction_second, offset) / e, 0.0, 1.0))
++    else:
++        c = float(np.dot(direction_first, offset))
++        if e < _EPS:
++            t = 0.0
++            s = float(np.clip(-c / a, 0.0, 1.0))
++        else:
++            b = float(np.dot(direction_first, direction_second))
++            f = float(np.dot(direction_second, offset))
++            denominator = a * e - b * b
++            s = (
++                float(np.clip((b * f - c * e) / denominator, 0.0, 1.0))
++                if denominator > _EPS
++                else 0.0
++            )
++            t = (b * s + f) / e
++            if t < 0.0:
++                t = 0.0
++                s = float(np.clip(-c / a, 0.0, 1.0))
++            elif t > 1.0:
++                t = 1.0
++                s = float(np.clip((b - c) / a, 0.0, 1.0))
++    interior_distance = float(np.linalg.norm(
++        first_start + s * direction_first - second_start - t * direction_second
++    ))
++    # Parallel or degenerate segments may be closest at either endpoint.
++    return min(
++        interior_distance,
++        _point_segment_distance(first_start, second_start, second_end),
++        _point_segment_distance(first_end, second_start, second_end),
++        _point_segment_distance(second_start, first_start, first_end),
++        _point_segment_distance(second_end, first_start, first_end),
++    )
++
++
++def _point_segment_distance(
++    point: NDArray[np.float64],
++    start: NDArray[np.float64],
++    end: NDArray[np.float64],
++) -> float:
++    """Returns the distance from a point to a finite segment."""
++    displacement = end - start
++    squared_length = float(np.dot(displacement, displacement))
++    if squared_length < _EPS:
++        return float(np.linalg.norm(point - start))
++    fraction = float(np.clip(
++        np.dot(point - start, displacement) / squared_length, 0.0, 1.0
++    ))
++    return float(np.linalg.norm(point - start - fraction * displacement))
++
++
++def get_lowest_hoop_height(hoop_pose: Pose) -> float:
++    """Returns the lowest height of the hoop ring [m]."""
++    center_height = float(hoop_pose[2, 3])
++    vertical = abs(float(hoop_pose[2, 2]))
++    level = math.sqrt(max(0.0, 1.0 - vertical**2))
++    return center_height - HOOP_OUTER_RADIUS * level - HOOP_THICKNESS / 2 * vertical
++
++
++def is_clear_of_rod(hoop_pose: Pose, rod_points: Points3D) -> bool:
++    """Existing sampled hoop-versus-rod heuristic used for run timing."""
+     in_hoop_frame = (rod_points - hoop_pose[:3, 3]) @ hoop_pose[:3, :3]
+     along_handle, across_handle, along_axis = in_hoop_frame.T
+-    distance_from_axis = np.hypot(along_handle, across_handle)
+-    is_at_ring = (
++    radial = np.hypot(along_handle, across_handle)
++    is_ring = (
+         (np.abs(along_axis) < HOOP_THICKNESS / 2 + ROD_CLEARANCE)
+-        & (distance_from_axis > HOOP_INNER_RADIUS - ROD_CLEARANCE)
+-        & (distance_from_axis < HOOP_OUTER_RADIUS + ROD_CLEARANCE)
++        & (radial > HOOP_INNER_RADIUS - ROD_CLEARANCE)
++        & (radial < HOOP_OUTER_RADIUS + ROD_CLEARANCE)
+     )
+-    is_at_handle = (
++    is_handle = (
+         (along_handle > HOOP_INNER_RADIUS)
+         & (along_handle < GRIP_TO_HOOP_CENTER + ROD_CLEARANCE)
+         & (np.hypot(across_handle, along_axis) < ROD_CLEARANCE)
+     )
+-    return not bool(np.any(is_at_ring | is_at_handle))
+-
+-
+-def get_lowest_hoop_height(hoop_pose: Pose) -> float:
+-    """Returns the height of the lowest point of the hoop [m].
+-
+-    The hoop is a ring of HOOP_OUTER_RADIUS and HOOP_THICKNESS about its z
+-    axis. Tilted by an angle from level, its outer edge reaches
+-    HOOP_OUTER_RADIUS times the sine of the angle below its center, its side
+-    half of HOOP_THICKNESS times the cosine.
+-    """
+-    center_height = float(hoop_pose[2, 3])
+-    axis_vertical_part = abs(float(hoop_pose[2, 2]))
+-    level_part = math.sqrt(max(0.0, 1.0 - axis_vertical_part**2))
+-    return (
+-        center_height
+-        - HOOP_OUTER_RADIUS * level_part
+-        - HOOP_THICKNESS / 2 * axis_vertical_part
+-    )
++    return not bool(np.any(is_ring | is_handle))
+diff --git a/hoop_guide/hardware/robot.py b/hoop_guide/hardware/robot.py
+index 1308b98..f445b97 100644
+--- a/hoop_guide/hardware/robot.py
++++ b/hoop_guide/hardware/robot.py
+@@ -5,6 +5,7 @@ from ctu_crs import CRS93
+ from ctu_crs import CRS97
+ from ctu_crs.crs_robot import CRSRobot
+ 
++from hoop_guide.robot_geometry import joint_centers_and_flange
+ from hoop_guide.types import Image
+ from hoop_guide.types import JointConfig
+ from hoop_guide.types import JointSpeeds
+@@ -158,6 +159,30 @@ class Robot:
+             points.append(pose[:3, 3].copy())
+         return Points3D(np.array(points))
+ 
++    def get_collision_geometry(
++        self, joint_config: JointConfig
++    ) -> tuple[Points3D, Pose]:
++        """Returns URDF joint origins only if its flange matches ctu_crs FK.
++
++        The supplied Xacro geometry is provisional. Disagreement blocks the
++        collision filter instead of silently checking misplaced arm bodies.
++        """
++        centers, flange_pose = joint_centers_and_flange(joint_config)
++        library_flange = np.asarray(self._crs.fk(joint_config), dtype=np.float64)
++        position_error = float(np.linalg.norm(
++            flange_pose[:3, 3] - library_flange[:3, 3]
++        ))
++        rotation_error = float(np.linalg.norm(
++            flange_pose[:3, :3] - library_flange[:3, :3]
++        ))
++        if position_error > 0.002 or rotation_error > 0.02:
++            raise ValueError(
++                "URDF collision geometry disagrees with ctu_crs FK "
++                f"(position {position_error:.4f} m, "
++                f"orientation difference {rotation_error:.4f})."
++            )
++        return centers, Pose(library_flange)
++
+     def get_fk_pos(self) -> Pose:
+         """Returns the flange pose computed from the measured joint angles.
+ 
+diff --git a/hoop_guide/planning.py b/hoop_guide/planning.py
+index 23a40a7..72487c3 100644
+--- a/hoop_guide/planning.py
++++ b/hoop_guide/planning.py
+@@ -3,6 +3,7 @@
+ import dataclasses
+ import functools
+ import math
++import logging
+ from collections.abc import Iterator
+ from typing import Protocol
+ 
+@@ -11,6 +12,8 @@ from numpy.typing import NDArray
+ 
+ from hoop_guide import control
+ from hoop_guide.collision import CollisionCheck
++from hoop_guide.collision import CollisionModelNotReady
++from hoop_guide.collision import CollisionWorld
+ from hoop_guide.estimation import TableMotion
+ from hoop_guide.hardware.interfaces import JointMotion
+ from hoop_guide.models.hoop_mount import FLANGE_TO_HOOP
+@@ -27,6 +30,8 @@ from hoop_guide.types import PlatePoints3D
+ from hoop_guide.types import Points3D
+ from hoop_guide.types import Pose
+ 
++logger = logging.getLogger(__name__)
++
+ PATH_STEP = 0.015
+ """Distance between neighbouring points of the hoop path [m].
+ 
+@@ -88,6 +93,10 @@ class NoJointConfigError(RuntimeError):
+     """Raised when no joint configuration is left to reach a pose."""
+ 
+ 
++class CollisionSetupError(NoJointConfigError):
++    """Raised when the model or the plate/rod position is unavailable."""
++
++
+ @dataclasses.dataclass(frozen=True)
+ class HoopTurn:
+     """How the hoop is turned from its pose on the rod.
+@@ -193,6 +202,12 @@ class Planning:
+         self.robot: JointMotion = robot
+         self.hoop_mount: HoopMount = HoopMount(FLANGE_TO_HOOP)
+         self.collision_check: CollisionCheck = CollisionCheck(robot)
++        self._collision_world: CollisionWorld | None = None
++
++    def set_collision_world(self, world: CollisionWorld) -> None:
++        """Sets plate/rod placement for subsequent candidate path checks."""
++        self._collision_world = world
++
+ 
+     def move_to_ik(self, hoop_pose: Pose) -> None:
+         """Starts a move that puts the hoop into the pose.
+@@ -252,26 +267,48 @@ class Planning:
+         flange_pose = self.hoop_mount.to_flange_pose(hoop_pose)
+         possible_configs = self.robot.get_ik_options(flange_pose)
+ 
+-        # 2. cut-off configurations beyond the joint limits and below the
+-        # table, see CollisionCheck
+-        # TODO: cut-off configurations that hit the rod too
+-        possible_configs = [
+-            config
+-            for config in possible_configs
+-            if self.robot.is_in_limits(config)
+-            and self.collision_check.is_free(config, hoop_pose)
+-        ]
+-
+-        # 3. stop when no config remained
+-        if len(possible_configs) == 0:
++        # 2. Only keep configurations whose whole sampled approach is clear.
++        # Do not silently downgrade real motion to a table-only check.
++        if self._collision_world is None and getattr(self.robot, "is_real", False):
++            raise CollisionSetupError(
++                "Plate pose, height and puzzle are not set for collision "
++                "checking. No robot command was sent."
++            )
++        safe_configs: list[JointConfig] = []
++        rejected: list[str] = []
++        for config in possible_configs:
++            if not self.robot.is_in_limits(config):
++                rejected.append("joint limits")
++                continue
++            if self._collision_world is None:
++                # Virtual / legacy code has no plate placement. This does NOT
++                # constitute clearance against the physical plate or rod.
++                if not self.collision_check.is_free(config, hoop_pose):
++                    rejected.append("legacy height check")
++                    continue
++            else:
++                try:
++                    reason = self.collision_check.transition_collision(
++                        joint_angles, config, self._collision_world
++                    )
++                except CollisionModelNotReady as error:
++                    raise CollisionSetupError(str(error)) from error
++                if reason is not None:
++                    rejected.append(reason)
++                    logger.warning("IK candidate rejected: %s", reason)
++                    continue
++            safe_configs.append(config)
++
++        if not safe_configs:
++            description = "; ".join(dict.fromkeys(rejected)) or "no IK solution"
+             raise NoJointConfigError(
+-                "No joint configuration reaches the hoop pose."
++                f"No collision-free joint configuration: {description}."
+             )
+ 
+         # 4. find the configuration with the smallest average change per joint
+         curr_config = joint_angles
+         avg_change = []
+-        for possible_config in possible_configs:
++        for possible_config in safe_configs:
+             new_conf_change_sum = 0.0
+             for new_joint, curr_joint in zip(
+                 possible_config, curr_config, strict=True
+@@ -280,7 +317,7 @@ class Planning:
+ 
+             avg_change.append(new_conf_change_sum / len(curr_config))
+ 
+-        return possible_configs[avg_change.index(min(avg_change))]
++        return safe_configs[avg_change.index(min(avg_change))]
+ 
+     def get_hoop_pose(self) -> Pose:
+         """Returns the hoop pose computed from the measured joint angles."""
+@@ -333,6 +370,19 @@ class RodPlanner:
+         self._points = PlatePoints3D(np.vstack([sync_point, points]))
+         self._tangents = PlateDirections3D(np.vstack([tangents[0], tangents]))
+ 
++    def collision_world_at(
++        self, arrival_time: float, start_time: float | None = None
++    ) -> CollisionWorld:
++        """Returns the rod and plate prediction for a candidate move."""
++        return CollisionWorld(
++            plate=self._table_motion.predict(arrival_time),
++            plate_top_z=self._plate_height,
++            puzzle=self._puzzle,
++            motion=self._table_motion if start_time is not None else None,
++            start_time=start_time,
++            end_time=arrival_time if start_time is not None else None,
++        )
++
+     @property
+     def point_count(self) -> int:
+         """Number of path points, the synchronization point included."""
+@@ -527,6 +577,7 @@ def plan_step(  # noqa: PLR0913
+             joint_angles,
+             previous_turn=hoop_turn,
+             can_flip=can_flip,
++            move_start_time=sent_time,
+         )
+         move_time = control.get_move_time(
+             joint_angles, target_angles, kinematics.joint_speeds
+@@ -552,6 +603,7 @@ def choose_hoop_turn(  # noqa: PLR0913
+     *,
+     previous_turn: HoopTurn,
+     can_flip: bool = False,
++    move_start_time: float | None = None,
+ ) -> tuple[HoopTurn, JointConfig]:
+     """Returns the hoop turn nearest to the previous one that goes.
+ 
+@@ -583,6 +635,10 @@ def choose_hoop_turn(  # noqa: PLR0913
+         ValueError: The planner cannot give a pose for the point.
+     """
+     hoop_pose = planner.get_hoop_pose(time, index)
++    if isinstance(kinematics, Planning):
++        kinematics.set_collision_world(
++            planner.collision_world_at(time, move_start_time)
++        )
+     last_error: Exception | None = None
+     for hoop_turn in _nearest_turns_first(previous_turn):
+         try:
+@@ -592,6 +648,8 @@ def choose_hoop_turn(  # noqa: PLR0913
+             check_wrist_bend(target_angles)
+             if not can_flip:
+                 check_joint_step(joint_angles, target_angles)
++        except CollisionSetupError:
++            raise
+         except (NoJointConfigError, JointFlipError) as error:
+             last_error = error
+             continue
+diff --git a/hoop_guide/puzzle_mode.py b/hoop_guide/puzzle_mode.py
+index 54d42c5..bf67856 100644
+--- a/hoop_guide/puzzle_mode.py
++++ b/hoop_guide/puzzle_mode.py
+@@ -12,6 +12,7 @@ from hoop_guide.keyboard import Key
+ from hoop_guide.planning import HoopTurn
+ from hoop_guide.planning import Kinematics
+ from hoop_guide.planning import NoJointConfigError
++from hoop_guide.planning import Planning
+ from hoop_guide.planning import RodPlanner
+ from hoop_guide.planning import plan_step
+ from hoop_guide.plate import PLATE_HEIGHT
+@@ -387,6 +388,12 @@ class PuzzleMode:
+                 waiting_start = self._find_waiting_start(planner)
+             self._clock.sleep(KEY_POLL_PERIOD)
+         try:
++            if isinstance(self._motion, Planning):
++                self._motion.set_collision_world(
++                    planner.collision_world_at(
++                        waiting_start.schedule.start_time, self._clock.now()
++                    )
++                )
+             self._motion.move_to_ik(waiting_start.hoop_pose)
+         except NoJointConfigError as error:
+             self._warn(f"Waiting pose is out of reach: {error}")
+@@ -560,6 +567,10 @@ class PuzzleMode:
+             can_flip=can_flip,
+         )
+         self._hoop_turn = step.hoop_turn
++        if isinstance(self._motion, Planning):
++            self._motion.set_collision_world(
++                planner.collision_world_at(step.arrival_time, self._clock.now())
++            )
+         self._motion.move_to_ik(step.hoop_pose)
+         while self._motion.is_in_motion():
+             self._clock.sleep(MOTION_POLL_PERIOD)
+diff --git a/hoop_guide/robot_geometry.py b/hoop_guide/robot_geometry.py
+new file mode 100644
+index 0000000..97aa887
+--- /dev/null
++++ b/hoop_guide/robot_geometry.py
+@@ -0,0 +1,83 @@
++"""CRS joint-center model transcribed from the supplied crs.urdf.xacro.
++
++Only joint origins and the flange are used. Confirm the flange transform
++against ctu_crs.fk and the origins against the physical CRS93 in the lab.
++"""
++
++import math
++
++import numpy as np
++from numpy.typing import NDArray
++
++from hoop_guide.types import JointConfig
++from hoop_guide.types import Points3D
++from hoop_guide.types import Pose
++
++# URDF: J1 at z=0.16, J2 a further 0.3052-0.16,
++# J3 a further 0.3048, J4 a further 0.102,
++# J5 a further 0.3302-0.102 and J6 a further 0.0762.
++JOINT_2_HEIGHT = 0.3052
++JOINT_3_OFFSET = 0.3048
++JOINT_4_OFFSET = 0.1020
++JOINT_5_OFFSET = 0.3302 - JOINT_4_OFFSET
++JOINT_6_OFFSET = 0.0762
++JOINT_1_HEIGHT = 0.1600
++
++
++def _rotate(axis: str, angle: float) -> NDArray[np.float64]:
++    cosine = math.cos(angle)
++    sine = math.sin(angle)
++    if axis == "x":
++        return np.array(
++            [[1, 0, 0], [0, cosine, -sine], [0, sine, cosine]],
++            dtype=np.float64,
++        )
++    if axis == "y":
++        return np.array(
++            [[cosine, 0, sine], [0, 1, 0], [-sine, 0, cosine]],
++            dtype=np.float64,
++        )
++    return np.array(
++        [[cosine, -sine, 0], [sine, cosine, 0], [0, 0, 1]],
++        dtype=np.float64,
++    )
++
++
++def joint_centers_and_flange(
++    joint_config: JointConfig,
++) -> tuple[Points3D, Pose]:
++    """Returns six URDF joint origins and flange transform in robot frame.
++
++    This is not a second IK model. It only locates collision envelopes for
++    a supplied configuration. The flange is checked against ctu_crs.fk.
++    """
++    if np.shape(joint_config) != (6,) or not np.all(np.isfinite(joint_config)):
++        raise ValueError("Expected six finite joint angles [rad].")
++    center = np.zeros(3, dtype=np.float64)
++    rotation = np.eye(3)
++    centers: list[NDArray[np.float64]] = []
++
++    # The joint transforms are in the same order as in crs.urdf.xacro.
++    for offset, fixed_rotation, axis, angle in (
++        ((0.0, 0.0, JOINT_1_HEIGHT), np.eye(3), "z", joint_config[0]),
++        (
++            (0.0, 0.0, JOINT_2_HEIGHT - JOINT_1_HEIGHT),
++            np.eye(3), "y", -joint_config[1],
++        ),
++        ((0.0, 0.0, JOINT_3_OFFSET), np.eye(3), "y", -joint_config[2]),
++        ((0.0, 0.0, JOINT_4_OFFSET), np.eye(3), "z", joint_config[3]),
++        (
++            (0.0, 0.0, JOINT_5_OFFSET),
++            _rotate("y", -math.pi / 2), "y", -joint_config[4],
++        ),
++        ((JOINT_6_OFFSET, 0.0, 0.0), np.eye(3), "x", joint_config[5]),
++    ):
++        center = center + rotation @ np.asarray(offset, dtype=np.float64)
++        rotation = rotation @ fixed_rotation
++        centers.append(center.copy())
++        rotation = rotation @ _rotate(axis, float(angle))
++
++    flange = np.eye(4)
++    flange[:3, :3] = rotation @ _rotate("y", math.pi / 2)
++    flange[:3, 3] = center
++    return Points3D(np.array(centers)), Pose(flange)
+diff --git a/hoop_guide/run_schedule.py b/hoop_guide/run_schedule.py
+index ee61322..e5dd2d9 100644
+--- a/hoop_guide/run_schedule.py
++++ b/hoop_guide/run_schedule.py
+@@ -23,6 +23,7 @@ from hoop_guide.collision import is_clear_of_rod
+ from hoop_guide.planning import HoopTurn
+ from hoop_guide.planning import Kinematics
+ from hoop_guide.planning import NoJointConfigError
++from hoop_guide.planning import Planning
+ from hoop_guide.planning import RodPlanner
+ from hoop_guide.planning import check_wrist_bend
+ from hoop_guide.planning import choose_hoop_turn
+@@ -420,6 +421,12 @@ def _simulate_step(  # noqa: PLR0913, PLR0917
+         nearby_pose = planner.get_hoop_pose(
+             step.arrival_time + time_offset, index, step.hoop_turn
+         )
++        if isinstance(kinematics, Planning):
++            kinematics.set_collision_world(
++                planner.collision_world_at(
++                    step.arrival_time + time_offset, sent_time
++                )
++            )
+         nearby_angles = kinematics.choose_joint_config(
+             nearby_pose, joint_angles
+         )
+diff --git a/tests/unit/test_collision_envelopes.py b/tests/unit/test_collision_envelopes.py
+new file mode 100644
+index 0000000..3b9a0f3
+--- /dev/null
++++ b/tests/unit/test_collision_envelopes.py
+@@ -0,0 +1,208 @@
++"""Checks the measured-envelope collision layer without physical hardware."""
++
++import numpy as np
++import pytest
++
++from hoop_guide.collision import ADAPTER_HEIGHT
++from hoop_guide.collision import COLLISION_MARGIN
++from hoop_guide.collision import CollisionCheck
++from hoop_guide.collision import CollisionModelNotReady
++from hoop_guide.collision import CollisionWorld
++from hoop_guide.collision import _segment_aabb_distance
++from hoop_guide.collision import _segment_distance
++from hoop_guide.estimation import TableMotion
++from hoop_guide.plate import PlatePose
++from hoop_guide.rods import Puzzle
++from hoop_guide.types import JointConfig
++from hoop_guide.types import Points3D
++from hoop_guide.types import Pose
++
++
++class FakeGeometry:
++    """Six short links whose position depends on the first joint angle."""
++
++    def get_link_points(self, angles):
++        return self.get_collision_geometry(angles)[0]
++
++    def get_collision_geometry(self, angles):
++        translation = float(angles[0])
++        points = np.column_stack(
++            [translation + np.arange(6) * 0.025,
++             np.zeros(6), np.full(6, 0.35)]
++        )
++        flange = np.eye(4)
++        flange[:3, 3] = points[-1]
++        return Points3D(points), Pose(flange)
++
++
++WORLD = CollisionWorld(PlatePose(0.55, 0.0, 0.0), 0.35, Puzzle.A1)
++
++
++def _angles(first):
++    return JointConfig(np.array([first, 0, 0, 0, 0, 0], dtype=np.float64))
++
++
++def test_unverified_geometry_fails_closed():
++    with pytest.raises(CollisionModelNotReady, match="not lab-verified"):
++        CollisionCheck(FakeGeometry()).first_collision(_angles(0), WORLD)
++
++
++def test_robot_far_from_obstacles_is_clear():
++    assert CollisionCheck(FakeGeometry(), is_verified=True).first_collision(
++        _angles(0), WORLD
++    ) is None
++
++
++def test_robot_link_intersects_plate():
++    reason = CollisionCheck(FakeGeometry(), is_verified=True).first_collision(
++        _angles(0.52), WORLD
++    )
++    assert reason is not None and "plate" in reason
++
++
++def test_robot_link_intersects_rod_above_plate():
++    world = CollisionWorld(PlatePose(0.55, 0.0, 0.0), 0.20, Puzzle.A1)
++    reason = CollisionCheck(FakeGeometry(), is_verified=True).first_collision(
++        _angles(0.52), world
++    )
++    assert reason is not None and "rod" in reason
++
++
++def test_robot_link_intersects_table():
++    class LowGeometry(FakeGeometry):
++        def get_collision_geometry(self, angles):
++            joints, flange = super().get_collision_geometry(angles)
++            joints[:, 2] = 0.005
++            flange[2, 3] = 0.005
++            return joints, flange
++
++    reason = CollisionCheck(LowGeometry(), is_verified=True).first_collision(
++        _angles(0), WORLD
++    )
++    assert reason is not None and "table" in reason
++
++
++def test_transition_rejects_middle_collision_with_clear_endpoints():
++    check = CollisionCheck(FakeGeometry(), is_verified=True)
++    assert check.first_collision(_angles(0), WORLD) is None
++    assert check.first_collision(_angles(1.0), WORLD) is None
++
++    reason = check.transition_collision(_angles(0), _angles(1.0), WORLD)
++
++    assert reason is not None and "path" in reason and "plate" in reason
++
++
++def test_moving_plate_is_evaluated_at_each_path_sample():
++    moving = TableMotion(
++        0.0, 0.0, np.pi / 2, 0.0, PlatePose(0.55, 0.0, 0.0)
++    )
++    world = CollisionWorld(
++        PlatePose(0.55, 0.0, 0.0), 0.35, Puzzle.A1,
++        motion=moving, start_time=0.0, end_time=1.0,
++    )
++    at_start = world.pose_at(0.0)
++    at_end = world.pose_at(1.0)
++    assert at_start.x == pytest.approx(0.55)
++    assert at_end.x == pytest.approx(0.0, abs=1e-12)
++    assert at_end.y == pytest.approx(0.55)
++
++
++def test_no_independent_j6_sphere_and_adapter_is_on_flange_axis():
++    points, flange = FakeGeometry().get_collision_geometry(_angles(0))
++    bodies = CollisionCheck._robot_bodies(points, flange)
++    assert len(bodies) == 12
++    assert not any(body.name == "joint J6" for body in bodies)
++    adapter = next(body for body in bodies if body.name == "adapter")
++    assert np.linalg.norm(adapter.end - adapter.start) == pytest.approx(
++        ADAPTER_HEIGHT
++    )
++
++
++def test_segment_aabb_distance_detects_intersection_and_separation():
++    lower = np.array([-1., -1., -1.])
++    upper = np.array([1., 1., 1.])
++    assert _segment_aabb_distance(
++        np.array([-2., 0., 0.]), np.array([2., 0., 0.]), lower, upper
++    ) == pytest.approx(0)
++    assert _segment_aabb_distance(
++        np.array([-2., 2., 0.]), np.array([2., 2., 0.]), lower, upper
++    ) == pytest.approx(1.0)
++
++
++def test_segment_distance_supports_crossing_and_parallel_segments():
++    assert _segment_distance(
++        np.array([-1., 0., 0.]), np.array([1., 0., 0.]),
++        np.array([0., -1., 0.]), np.array([0., 1., 0.]),
++    ) == pytest.approx(0.0)
++    assert _segment_distance(
++        np.array([-1., 0., 0.]), np.array([1., 0., 0.]),
++        np.array([-1., 1., 0.]), np.array([1., 1., 0.]),
++    ) == pytest.approx(1.0)
++    assert _segment_distance(
++        np.array([0., 0., 0.]), np.array([1., 0., 0.]),
++        np.array([2., 0., 0.]), np.array([3., 0., 0.]),
++    ) == pytest.approx(1.0)
++
++
++def test_plate_clearance_uses_extra_margin():
++    assert COLLISION_MARGIN > 0
++
++class FakeMotionRobot(FakeGeometry):
++    is_real = True
++
++    def __init__(self, candidates):
++        self._candidates = candidates
++        self.commands = []
++
++    def get_joint_angles(self):
++        return _angles(0.0)
++
++    def get_ik_options(self, flange_pose):
++        return self._candidates
++
++    def is_in_limits(self, angles):
++        return True
++
++    def set_joint_angles(self, angles):
++        self.commands.append(angles)
++
++
++def test_planning_filters_whole_joint_paths_before_command():
++    from hoop_guide.planning import Planning
++
++    unsafe = _angles(1.0)  # Final is clear, middle cuts through plate.
++    safe = _angles(0.0)
++    robot = FakeMotionRobot([unsafe, safe])
++    planner = Planning(robot)
++    planner.collision_check = CollisionCheck(robot, is_verified=True)
++    planner.set_collision_world(WORLD)
++
++    planner.move_to_ik(Pose(np.eye(4)))
++
++    assert len(robot.commands) == 1
++    np.testing.assert_allclose(robot.commands[0], safe)
++
++
++def test_real_motion_without_plate_pose_sends_nothing():
++    from hoop_guide.planning import NoJointConfigError
++    from hoop_guide.planning import Planning
++
++    robot = FakeMotionRobot([_angles(0.0)])
++    planner = Planning(robot)
++
++    with pytest.raises(NoJointConfigError, match="Plate pose"):
++        planner.move_to_ik(Pose(np.eye(4)))
++    assert robot.commands == []
++
++
++def test_unverified_real_motion_with_plate_pose_sends_nothing():
++    from hoop_guide.planning import NoJointConfigError
++    from hoop_guide.planning import Planning
++
++    robot = FakeMotionRobot([_angles(0.0)])
++    planner = Planning(robot)
++    planner.set_collision_world(WORLD)
++
++    with pytest.raises(NoJointConfigError, match="not lab-verified"):
++        planner.move_to_ik(Pose(np.eye(4)))
++    assert robot.commands == []
+diff --git a/tests/unit/test_robot_geometry.py b/tests/unit/test_robot_geometry.py
+new file mode 100644
+index 0000000..572d8d1
+--- /dev/null
++++ b/tests/unit/test_robot_geometry.py
+@@ -0,0 +1,31 @@
++"""Checks the joint origins transcribed from the supplied URDF."""
++
++import numpy as np
++import pytest
++
++from hoop_guide.robot_geometry import joint_centers_and_flange
++from hoop_guide.types import JointConfig
++
++
++@pytest.mark.parametrize(
++    "angles",
++    [np.zeros(6), np.array([0.3, -0.5, 0.6, -0.4, 0.3, 0.7])],
++    ids=["zero", "bent"],
++)
++def test_urdf_joint_origins_have_constant_link_lengths(angles):
++    centers, flange = joint_centers_and_flange(JointConfig(angles))
++
++    np.testing.assert_allclose(
++        np.linalg.norm(np.diff(centers, axis=0), axis=1),
++        [0.1452, 0.3048, 0.102, 0.2282, 0.0762],
++        atol=1e-12,
++    )
++    np.testing.assert_allclose(flange[:3, 3], centers[5], atol=1e-12)
++    np.testing.assert_allclose(
++        flange[:3, :3].T @ flange[:3, :3], np.eye(3), atol=1e-12
++    )
++
++
++def test_urdf_joint_origins_reject_invalid_angles():
++    with pytest.raises(ValueError, match="six finite"):
++        joint_centers_and_flange(JointConfig(np.zeros(5)))

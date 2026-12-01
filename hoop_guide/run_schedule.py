@@ -23,6 +23,7 @@ from hoop_guide.collision import is_clear_of_rod
 from hoop_guide.planning import HoopTurn
 from hoop_guide.planning import Kinematics
 from hoop_guide.planning import NoJointConfigError
+from hoop_guide.planning import Planning
 from hoop_guide.planning import RodPlanner
 from hoop_guide.planning import check_wrist_bend
 from hoop_guide.planning import choose_hoop_turn
@@ -420,6 +421,12 @@ def _simulate_step(  # noqa: PLR0913, PLR0917
         nearby_pose = planner.get_hoop_pose(
             step.arrival_time + time_offset, index, step.hoop_turn
         )
+        if isinstance(kinematics, Planning):
+            kinematics.set_collision_world(
+                planner.collision_world_at(
+                    step.arrival_time + time_offset, sent_time
+                )
+            )
         nearby_angles = kinematics.choose_joint_config(
             nearby_pose, joint_angles
         )
