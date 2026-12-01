@@ -6,6 +6,7 @@ import pytest
 from hoop_guide.plate import MARKER_CENTERS
 from hoop_guide.plate import MARKER_SIZE
 from hoop_guide.plate import PlatePose
+from hoop_guide.plate_tracker import CAMERA_LATENCY
 from hoop_guide.plate_tracker import PLATE_SAMPLE_COUNT
 from hoop_guide.plate_tracker import PlateTracker
 from hoop_guide.types import Homography
@@ -61,7 +62,11 @@ def rotating_plate_pose(exposure_time, angular_velocity):
 
 
 def track(
-    tracker, frame_count, angular_velocity, start=0.0, camera_latency=0.0
+    tracker,
+    frame_count,
+    angular_velocity,
+    start=0.0,
+    camera_latency=CAMERA_LATENCY,
 ):
     """Feeds frames of a rotating plate, returns the last exposure time.
 

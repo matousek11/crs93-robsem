@@ -7,17 +7,20 @@ from hoop_guide.plate import estimate_plate_pose
 from hoop_guide.types import Homography
 from hoop_guide.vision import Frame
 
-# The camera gives about 4.3 frames per second, so 100 frames take about
-# 23 s. In the lab on 2026-11-25, 50 frames (11.5 s) gave the angular
-# velocity 0.5 to 3 % off, the plate was up to 14 deg off its prediction
-# 40 s later, when the run ends. The error of the fitted slope falls with
-# the measured time to the power of 1.5, so 23 s give it about 3 times
-# smaller.
-PLATE_SAMPLE_COUNT = 100
+# The camera gives about 4.3 frames per second, so 50 frames take about
+# 11.5 s. In the lab on 2026-11-25 they gave the angular velocity 0.5 to 3 %
+# off, the plate was up to 14 deg off its prediction 40 s later, when the
+# run ends. 100 frames (23 s) were still about 1 % off on 2026-12-01, so
+# went back to 50 on that day: rod D refines the motion from new frames
+# before its start, see PuzzleMode, the other rods do not.
+PLATE_SAMPLE_COUNT = 50
 """Number of plate poses the table motion is fitted to."""
 
-# TODO: measure in the lab.
-CAMERA_LATENCY = 0.0
+# Estimated on 2026-12-01, not measured: grab_image of ctu_crs starts and
+# stops grabbing on every call, about 230 ms each, and the image is
+# exposed somewhere inside it. TODO: tune in the lab, the rod ran ahead of
+# the hoop with 0.
+CAMERA_LATENCY = 0.15
 """Time from the exposure of an image to the timestamp of its frame [s]."""
 
 

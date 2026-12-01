@@ -13,6 +13,7 @@ from hoop_guide.planning import RodPlanner
 from hoop_guide.plate import MARKER_CENTERS
 from hoop_guide.plate import MARKER_SIZE
 from hoop_guide.plate import PlatePose
+from hoop_guide.plate_tracker import CAMERA_LATENCY
 from hoop_guide.puzzle_mode import BACK_OUT_HOLD_TIMEOUT
 from hoop_guide.puzzle_mode import INITIAL_SEARCH_TIME
 from hoop_guide.puzzle_mode import MEASUREMENT_TIMEOUT
@@ -138,7 +139,8 @@ class FakeFrames:
         )
         timestamp = math.floor(now / FRAME_PERIOD + 1e-9) * FRAME_PERIOD
         markers = (
-            (plate_marker(plate_pose_at(timestamp)),)
+            # The image was exposed CAMERA_LATENCY before its timestamp.
+            (plate_marker(plate_pose_at(timestamp - CAMERA_LATENCY)),)
             if self._is_plate_visible and not is_hidden
             else ()
         )
