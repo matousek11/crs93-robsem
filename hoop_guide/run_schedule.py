@@ -20,6 +20,7 @@ import numpy as np
 
 from hoop_guide import control
 from hoop_guide.collision import is_clear_of_rod
+from hoop_guide.estimation import TableMotion
 from hoop_guide.planning import HoopTurn
 from hoop_guide.planning import Kinematics
 from hoop_guide.planning import NoJointConfigError
@@ -76,6 +77,12 @@ READY_FLAG_DELAY = 0.0
 # at that table position with the wrist kept off the rod, 3 deg ended the
 # search after 4.5 s in one direction of the table and after 17 s in the
 # other, where no start before 39 s had a run of 3 deg.
+# Runs of rod D with 0.7 and 1.2 deg failed on the rod in the lab on
+# 2026-12-01, the joint configuration flipped, one with 5.3 deg went down.
+MIN_JOINT_MARGIN = math.radians(2.0)
+"""Smallest joint margin of a run of rod D that is used, see
+find_waiting_run_schedules [rad]."""
+
 GOOD_JOINT_MARGIN = math.radians(3.0)
 """Joint margin of a run of rod D after which no later start is tried, see
 find_waiting_run_schedules [rad]."""
@@ -234,7 +241,8 @@ def find_waiting_run_schedules(  # noqa: PLR0913
     WAITING_SEARCH_STEP from earliest_start for one turn of the table, at
     most MAX_WAITING_SEARCH_WINDOW, each with every waiting turn, see
     _get_waiting_turns. A run goes when the hoop sent there now can stand
-    there WAIT_MARGIN before the start, the rod passes the standing hoop in
+    there WAIT_MARGIN before the start, the joint margin of the run is at
+    least MIN_JOINT_MARGIN, the rod passes the standing hoop in
     every heading of the table (is_clear_of_rod), so the hoop may stand
     there longer, and the run goes down and follows the bottom as in
     find_run_schedule. The way back up is not required, the puzzle is solved
@@ -284,7 +292,10 @@ def find_waiting_run_schedules(  # noqa: PLR0913
                 waiting_turn,
                 start_time,
             )
-            if schedule is not None:
+            if (
+                schedule is not None
+                and schedule.joint_margin >= MIN_JOINT_MARGIN
+            ):
                 waiting_starts.append(
                     WaitingStart(
                         hoop_pose=waiting_pose,
@@ -427,15 +438,10 @@ def retime_waiting_start(  # noqa: PLR0913
             reach.
     """
     start_time = waiting_start.schedule.start_time
-    planned_heading = searched_planner.table_motion.predict(start_time).heading
     table_motion = planner.table_motion
-    time_shift = 0.0
-    if table_motion.angular_velocity != 0.0:
-        heading_error = math.remainder(
-            planned_heading - table_motion.predict(start_time).heading,
-            2 * math.pi,
-        )
-        time_shift = heading_error / table_motion.angular_velocity
+    time_shift = get_heading_time_shift(
+        searched_planner.table_motion, table_motion, start_time
+    )
     waiting_turn = waiting_start.hoop_turn
     waiting_pose = planner.get_hoop_pose(
         start_time + time_shift, _SYNC_INDEX, waiting_turn
@@ -468,6 +474,30 @@ def retime_waiting_start(  # noqa: PLR0913
         joint_angles=waiting_angles,
         lead_time=lead_time,
     )
+
+
+def get_heading_time_shift(
+    planned_motion: TableMotion, table_motion: TableMotion, time: float
+) -> float:
+    """Returns when the plate has the heading planned for time, from it [s].
+
+    By table_motion, the plate has the heading planned_motion gives it at
+    time this much later, negative for earlier, the nearest such moment. 0
+    when the table stands.
+
+    Args:
+        planned_motion: Motion the heading was planned with.
+        table_motion: More accurate motion of the table.
+        time: time.monotonic the heading was planned for [s].
+    """
+    if table_motion.angular_velocity == 0.0:
+        return 0.0
+    heading_error = math.remainder(
+        planned_motion.predict(time).heading
+        - table_motion.predict(time).heading,
+        2 * math.pi,
+    )
+    return heading_error / table_motion.angular_velocity
 
 
 def _shift(waiting_start: WaitingStart, time_shift: float) -> WaitingStart:

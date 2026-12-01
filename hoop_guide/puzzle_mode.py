@@ -25,6 +25,7 @@ from hoop_guide.rods import Puzzle
 from hoop_guide.run_check import get_hoop_offset
 from hoop_guide.run_check import get_plate_error
 from hoop_guide.run_schedule import BOTTOM_WAIT
+from hoop_guide.run_schedule import MIN_JOINT_MARGIN
 from hoop_guide.run_schedule import SEARCH_WINDOW
 from hoop_guide.run_schedule import RunPhase
 from hoop_guide.run_schedule import RunSchedule
@@ -32,6 +33,7 @@ from hoop_guide.run_schedule import WaitingStart
 from hoop_guide.run_schedule import choose_waiting_start
 from hoop_guide.run_schedule import find_run_schedule
 from hoop_guide.run_schedule import find_waiting_run_schedules
+from hoop_guide.run_schedule import get_heading_time_shift
 from hoop_guide.run_schedule import get_turn_time
 from hoop_guide.run_schedule import retime_waiting_start
 from hoop_guide.types import Homography
@@ -69,6 +71,19 @@ hoop moves to the start of rod D, about 2 s of frames."""
 
 REFINE_TIMEOUT = 5.0
 """Longest wait for the REFINE_SAMPLE_COUNT plate poses [s]."""
+
+# The search of 2026-12-01 simulated with the motion of 14 s of frames, the
+# start then moved by up to 25 deg. The error of the fitted slope falls with
+# the measured time to the power of 1.5.
+SEARCH_BASELINE = 30.0
+"""Time the plate poses span before the search of rod D [s]."""
+
+FINAL_REFINE_LEAD = 1.0
+"""How long before the start of rod D the table motion is refined from the
+frames seen while the hoop waits [s]."""
+
+MIN_WAITING_SAMPLES = 3
+"""Fewest plate poses seen while the hoop waits that refine the motion."""
 
 KEY_POLL_PERIOD = 0.02
 """Time between two looks for a key press while the robot stands [s]."""
@@ -401,9 +416,10 @@ class PuzzleMode:
 
         For rod D. Enter searches for a start, see _find_waiting_start. The
         hoop then moves at once to the planned joint angles where the
-        synchronization point is at the start and stands there until it. The
-        c key while waiting, or an arrival after the start, return the robot
-        home.
+        synchronization point is at the start and stands there until it,
+        collecting frames. FINAL_REFINE_LEAD before the start they refine the
+        table motion and move the start, see _refine_start. The c key while
+        waiting, or an arrival after the start, return the robot home.
 
         Returns:
             The path to go down, with the refined table motion.
@@ -436,21 +452,68 @@ class PuzzleMode:
             )
             self._robot.soft_home()
             return None
+        new_samples: list[tuple[float, PlatePose]] = []
+        is_refined = False
         while self._clock.now() < start_time:
             if self._keyboard.poll_key() is Key.STOP:
                 self._info("Stopped, returning home.")
                 self._robot.soft_home()
                 return None
+            self._take_plate_sample(new_samples)
+            if not is_refined and start_time - self._clock.now() <= (
+                FINAL_REFINE_LEAD
+            ):
+                is_refined = True
+                planner, start_time = self._refine_start(
+                    planner, start_time, new_samples
+                )
             self._clock.sleep(KEY_POLL_PERIOD)
         return planner
+
+    def _refine_start(
+        self,
+        planner: RodPlanner,
+        start_time: float,
+        new_samples: list[tuple[float, PlatePose]],
+    ) -> tuple[RodPlanner, float]:
+        """Refines the table motion while the hoop waits, moves the start.
+
+        The frames seen while the hoop stands give the longest time since the
+        measurement. The start moves to when the plate has, by the refined
+        motion, the heading it was planned for, see get_heading_time_shift.
+        With fewer than MIN_WAITING_SAMPLES plate poses, the arm may hide
+        the markers, nothing changes.
+
+        Returns:
+            The path with the refined table motion and the start [s].
+        """
+        planned_motion = planner.table_motion
+        if len(new_samples) < MIN_WAITING_SAMPLES:
+            self._info(
+                f"The plate was seen in {len(new_samples)} frames while the"
+                " hoop waited, the table motion is not refined."
+            )
+            return planner, start_time
+        planner = self._fit_refined_motion(
+            planner, new_samples, "at the start", start_time
+        )
+        time_shift = get_heading_time_shift(
+            planned_motion, planner.table_motion, start_time
+        )
+        self._planned_sent_times = {
+            key: sent_time + time_shift
+            for key, sent_time in self._planned_sent_times.items()
+        }
+        return planner, start_time + time_shift
 
     def _find_waiting_start(
         self, planner: RodPlanner
     ) -> tuple[WaitingStart, RodPlanner] | None:
         """Searches for a start of rod D, None when there is none in time.
 
-        The table motion is refined from new frames first, so the search
-        simulates the table as it turns: on 2026-12-01 the motion measured
+        The table motion is refined from new frames first, until they span
+        SEARCH_BASELINE from the measurement, so the search simulates the
+        table as it turns: on 2026-12-01 the motion measured
         from PLATE_SAMPLE_COUNT frames was up to 4 % off and the real runs
         went other ways than the simulated ones. Starts are tried for one
         turn of the table from SEARCH_TIME_MARGIN times the time of the
@@ -462,7 +525,9 @@ class PuzzleMode:
         Returns:
             The run and the path with the refined table motion.
         """
-        planner = self._refine_table_motion(planner, "now")
+        planner = self._refine_table_motion(
+            planner, "now", min_baseline=SEARCH_BASELINE
+        )
         search_start = self._clock.now()
         turn_time = get_turn_time(
             self._table_motion.angular_velocity
@@ -485,8 +550,10 @@ class PuzzleMode:
         self._expected_search_time = search_time
         if not waiting_starts:
             self._warn(
-                "No run down the rod goes through in one turn of the table."
-                " Press Enter to search again, c to stop."
+                "No run down the rod with the joints"
+                f" {math.degrees(MIN_JOINT_MARGIN):.0f} deg from their limits"
+                " in one turn of the table. Press Enter to search again, c to"
+                " stop."
             )
             return None
         waiting_start = choose_waiting_start(
@@ -532,44 +599,37 @@ class PuzzleMode:
         planner: RodPlanner,
         check_name: str,
         check_time: float | None = None,
+        min_baseline: float = 0.0,
     ) -> RodPlanner:
         """Returns the path with the table motion refined from new frames.
 
-        Collects REFINE_SAMPLE_COUNT new plate poses within REFINE_TIMEOUT
-        and fits the motion to them and all collected before, see
+        Collects at least REFINE_SAMPLE_COUNT new plate poses, and more until
+        the plate poses span min_baseline from the first measured one, and
+        fits the motion to them and all collected before, see
         refine_table_motion. Without them the path is returned unchanged.
 
         Args:
             planner: Path with the table motion so far.
             check_name: When the plate is compared for the log, e.g. "now".
             check_time: time.monotonic of that moment, now when None [s].
+            min_baseline: Time the plate poses must span [s].
         """
-        table_motion = self._table_motion
-        if self._frames is None or self._homography is None:
+        if not self._plate_samples:
             return planner
-        if table_motion is None:
-            return planner
+        baseline_end = self._plate_samples[0][0] + min_baseline
+        remaining_time = baseline_end - self._clock.now()
+        if remaining_time > 1.0:
+            self._info(
+                f"Collecting frames for {remaining_time:.0f} s, so the table"
+                " motion is measured over a longer time..."
+            )
         new_samples: list[tuple[float, PlatePose]] = []
-        deadline = self._clock.now() + REFINE_TIMEOUT
-        # Only frames newer than every plate pose collected before.
-        last_exposure_time = (
-            self._plate_samples[-1][0] if self._plate_samples else -math.inf
-        )
+        deadline = max(self._clock.now(), baseline_end) + REFINE_TIMEOUT
         while (
             len(new_samples) < REFINE_SAMPLE_COUNT
-            and self._clock.now() <= deadline
-        ):
-            frame = self._frames.latest
-            if (
-                frame is not None
-                and frame.timestamp - CAMERA_LATENCY > last_exposure_time
-            ):
-                last_exposure_time = frame.timestamp - CAMERA_LATENCY
-                plate_pose = estimate_plate_pose(
-                    frame.markers, self._homography
-                )
-                if plate_pose is not None:
-                    new_samples.append((last_exposure_time, plate_pose))
+            or new_samples[-1][0] < baseline_end
+        ) and self._clock.now() <= deadline:
+            self._take_plate_sample(new_samples)
             self._clock.sleep(FRAME_POLL_PERIOD)
         if len(new_samples) < REFINE_SAMPLE_COUNT:
             self._info(
@@ -577,6 +637,50 @@ class PuzzleMode:
                 " table motion is not refined."
             )
             return planner
+        return self._fit_refined_motion(
+            planner, new_samples, check_name, check_time
+        )
+
+    def _take_plate_sample(
+        self, new_samples: list[tuple[float, PlatePose]]
+    ) -> None:
+        """Adds the plate pose of the newest frame, when it is new.
+
+        Only a frame newer than every plate pose collected before, with the
+        plate seen. Its time is the exposure, see CAMERA_LATENCY.
+        """
+        if self._frames is None or self._homography is None:
+            return
+        frame = self._frames.latest
+        if frame is None:
+            return
+        exposure_time = frame.timestamp - CAMERA_LATENCY
+        last_samples = new_samples or self._plate_samples
+        if last_samples and exposure_time <= last_samples[-1][0]:
+            return
+        plate_pose = estimate_plate_pose(frame.markers, self._homography)
+        if plate_pose is not None:
+            new_samples.append((exposure_time, plate_pose))
+
+    def _fit_refined_motion(
+        self,
+        planner: RodPlanner,
+        new_samples: list[tuple[float, PlatePose]],
+        check_name: str,
+        check_time: float | None,
+    ) -> RodPlanner:
+        """Fits the motion to every plate pose and logs how it changed.
+
+        Args:
+            planner: Path with the table motion so far.
+            new_samples: Plate poses not fitted yet, newer than the others.
+            check_name: When the plate is compared for the log, e.g. "now".
+            check_time: time.monotonic of that moment, now when None [s].
+
+        Returns:
+            The path with the refined motion.
+        """
+        table_motion = planner.table_motion
         self._plate_samples = (*self._plate_samples, *new_samples)
         refined_motion = refine_table_motion(table_motion, self._plate_samples)
         if check_time is None:
@@ -586,12 +690,13 @@ class PuzzleMode:
             - table_motion.predict(check_time).heading,
             2 * math.pi,
         )
+        baseline = self._plate_samples[-1][0] - self._plate_samples[0][0]
         self._info(
-            "Table motion refined:"
-            f" {abs(refined_motion.angular_velocity):.4f} rad/s instead of"
-            f" {abs(table_motion.angular_velocity):.4f}, the plate"
-            f" {check_name} is {math.degrees(heading_change):+.1f} deg off"
-            " the previous prediction."
+            "Table motion refined over"
+            f" {baseline:.0f} s: {abs(refined_motion.angular_velocity):.4f}"
+            f" rad/s instead of {abs(table_motion.angular_velocity):.4f}, the"
+            f" plate {check_name} is {math.degrees(heading_change):+.1f} deg"
+            " off the previous prediction."
         )
         self._table_motion = refined_motion
         return planner.with_table_motion(refined_motion)

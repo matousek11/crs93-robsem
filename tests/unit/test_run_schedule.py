@@ -14,6 +14,7 @@ from hoop_guide.planning import RodPlanner
 from hoop_guide.plate import PlatePose
 from hoop_guide.rods import Puzzle
 from hoop_guide.run_schedule import GOOD_JOINT_MARGIN
+from hoop_guide.run_schedule import MIN_JOINT_MARGIN
 from hoop_guide.run_schedule import SEARCH_WINDOW
 from hoop_guide.run_schedule import WAIT_MARGIN
 from hoop_guide.run_schedule import WAITING_HANDLE_ANGLE_STEP
@@ -22,6 +23,7 @@ from hoop_guide.run_schedule import RunPhase
 from hoop_guide.run_schedule import choose_waiting_start
 from hoop_guide.run_schedule import find_run_schedule
 from hoop_guide.run_schedule import find_waiting_run_schedules
+from hoop_guide.run_schedule import get_heading_time_shift
 from hoop_guide.run_schedule import get_turn_time
 from hoop_guide.run_schedule import retime_waiting_start
 from hoop_guide.types import JointConfig
@@ -549,3 +551,33 @@ def test_retimed_start_of_a_standing_table_keeps_its_time():
     assert retimed.schedule.start_time == pytest.approx(
         waiting_start.schedule.start_time
     )
+
+
+def test_runs_below_the_minimal_joint_margin_are_left_out():
+    # The wrist is bent just over its limit, every run has a small margin.
+    kinematics = FakeKinematics(
+        wrist_bend=lambda pose: MIN_WRIST_BEND + MIN_JOINT_MARGIN / 2
+    )
+
+    assert find_all_waiting(rod_d_planner(), kinematics) == ()
+
+
+def test_heading_time_shift_finds_the_planned_heading():
+    planned = rod_d_planner().table_motion
+    faster = faster_planner(rod_d_planner(), 1.05).table_motion
+    time = 20.0
+
+    time_shift = get_heading_time_shift(planned, faster, time)
+
+    assert math.remainder(
+        faster.predict(time + time_shift).heading
+        - planned.predict(time).heading,
+        2 * math.pi,
+    ) == pytest.approx(0.0, abs=1e-9)
+    assert abs(time_shift) < TABLE_TURN_TIME / 2
+
+
+def test_heading_time_shift_of_a_standing_table_is_zero():
+    standing = rod_d_planner(angular_velocity=0.0).table_motion
+
+    assert get_heading_time_shift(standing, standing, 5.0) == 0.0

@@ -19,6 +19,7 @@ from hoop_guide.puzzle_mode import INITIAL_SEARCH_TIME
 from hoop_guide.puzzle_mode import MEASUREMENT_TIMEOUT
 from hoop_guide.puzzle_mode import MOTION_POLL_PERIOD
 from hoop_guide.puzzle_mode import REFINE_TIMEOUT
+from hoop_guide.puzzle_mode import SEARCH_BASELINE
 from hoop_guide.puzzle_mode import SEARCH_TIME_MARGIN
 from hoop_guide.puzzle_mode import PuzzleMode
 from hoop_guide.puzzle_mode import SystemClock
@@ -828,7 +829,7 @@ def test_rod_d_without_a_start_stays_home_until_stopped():
         is_reachable=lambda pose, time: pose[2, 3] >= LOW_HEIGHT,
     )
 
-    assert "No run down the rod goes through" in run.reporter.warnings[0]
+    assert "No run down the rod with the joints" in run.reporter.warnings[0]
     assert run.motion.moves == []
     assert run.robot.home_count == 0
 
@@ -964,3 +965,37 @@ def test_rod_d_waiting_pose_of_the_refined_motion_out_of_reach_searches_again():
 
     assert "refined table motion is out of reach" in run.reporter.warnings[0]
     assert run.motion.moves == []
+
+
+def test_rod_d_waits_for_frames_over_the_search_baseline_before_searching():
+    # Enter right after the measurement, which ends after about 5 s.
+    enter_time = 6.0
+    run = run_rod_d(timed_keys=[(enter_time, Key.ENTER)])
+
+    assert any("Collecting frames for" in info for info in run.reporter.infos)
+    assert run.motion.moves[0][0] >= SEARCH_BASELINE
+    assert run.robot.home_count == 1
+
+
+def test_rod_d_table_motion_is_refined_while_the_hoop_waits():
+    run = run_rod_d(timed_keys=[(ENTER_TIME, Key.ENTER)])
+
+    assert any(
+        "Table motion refined" in info and "at the start" in info
+        for info in run.reporter.infos
+    )
+
+
+def test_rod_d_hidden_plate_while_waiting_keeps_the_start():
+    # The plate is hidden from the move to the waiting pose on, after the
+    # two refined motions of about 1 s each.
+    run = run_rod_d(
+        timed_keys=[(ENTER_TIME, Key.ENTER)],
+        plate_hidden_after=ENTER_TIME + 1.95,
+    )
+
+    assert any(
+        "while the hoop waited, the table motion is not refined" in info
+        for info in run.reporter.infos
+    )
+    assert min(run.motion.heights()) == pytest.approx(BOTTOM_HEIGHT)
