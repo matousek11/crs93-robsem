@@ -99,7 +99,57 @@ def fit_table_motion(
         return None
 
     # Shortest step. A jump of pi or more between samples is not detectable.
-    unwrapped = np.unwrap(headings)
+    return _fit(
+        plate_pose_times, plate_center_x, plate_center_y, np.unwrap(headings)
+    )
+
+
+def refine_table_motion(
+    motion: TableMotion, samples: Sequence[tuple[float, PlatePose]]
+) -> TableMotion:
+    """Fits the motion again to samples far apart in time.
+
+    The samples may have gaps of many turns, for example the frames of the
+    first measurement and a few new ones. Each heading is unwrapped to the
+    one motion predicts at its time, so the prediction must be less than pi
+    off at every sample. The longer time between the first and the last
+    sample makes the angular velocity more accurate.
+
+    Args:
+        motion: Motion fitted before, used to unwrap the headings.
+        samples: Timed plate poses, oldest first, see fit_table_motion.
+
+    Raises:
+        ValueError: There are fewer than MIN_SAMPLES samples, a value is
+            not finite, or the times are not strictly increasing.
+    """
+    plate_pose_times, plate_center_x, plate_center_y, headings = _columns(
+        samples
+    )
+    _validate(plate_pose_times, plate_center_x, plate_center_y, headings)
+    if len(plate_pose_times) < MIN_SAMPLES:
+        raise ValueError(
+            f"At least {MIN_SAMPLES} samples are needed, got"
+            f" {len(plate_pose_times)}."
+        )
+    predicted_headings = np.array(
+        [motion.predict(float(time)).heading for time in plate_pose_times]
+    )
+    unwrapped = (
+        predicted_headings
+        + np.remainder(headings - predicted_headings + np.pi, 2 * np.pi)
+        - np.pi
+    )
+    return _fit(plate_pose_times, plate_center_x, plate_center_y, unwrapped)
+
+
+def _fit(
+    plate_pose_times: NDArray[np.float64],
+    plate_center_x: NDArray[np.float64],
+    plate_center_y: NDArray[np.float64],
+    unwrapped: NDArray[np.float64],
+) -> TableMotion:
+    """Fits the motion to samples with unwrapped headings [rad]."""
     t_ref = float(plate_pose_times[-1])
     heading_ref, angular_velocity = _fit_heading(
         plate_pose_times, unwrapped, t_ref

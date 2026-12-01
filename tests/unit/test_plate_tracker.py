@@ -223,3 +223,17 @@ def test_frame_older_than_the_last_plate_pose_raises():
 
     with pytest.raises(ValueError, match="order of their timestamps"):
         tracker.update(frame_with_plate(0.5, PlatePose(0.4, 0.1, 0.0)))
+
+
+def test_samples_are_the_plate_poses_the_motion_is_fitted_to():
+    tracker = PlateTracker(IDENTITY)
+
+    last_time = track(tracker, PLATE_SAMPLE_COUNT + 5, 0.3)
+
+    samples = tracker.samples
+    assert len(samples) == PLATE_SAMPLE_COUNT
+    assert samples[0][0] == pytest.approx(0.0)
+    assert samples[-1][0] < last_time
+    assert samples[-1][1].heading == pytest.approx(
+        0.3 * samples[-1][0], abs=1e-6
+    )

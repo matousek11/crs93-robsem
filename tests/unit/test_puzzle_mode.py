@@ -17,6 +17,7 @@ from hoop_guide.puzzle_mode import BACK_OUT_HOLD_TIMEOUT
 from hoop_guide.puzzle_mode import INITIAL_SEARCH_TIME
 from hoop_guide.puzzle_mode import MEASUREMENT_TIMEOUT
 from hoop_guide.puzzle_mode import MOTION_POLL_PERIOD
+from hoop_guide.puzzle_mode import REFINE_TIMEOUT
 from hoop_guide.puzzle_mode import SEARCH_TIME_MARGIN
 from hoop_guide.puzzle_mode import PuzzleMode
 from hoop_guide.puzzle_mode import SystemClock
@@ -219,6 +220,16 @@ class FakeMotion:
             raise NoJointConfigError("No joint configuration.")
         self.moves.append((self._clock.time, hoop_pose.copy()))
         self._joint_angles = JointConfig(np.r_[hoop_pose[:3, 3], 0.0, 1.0, 0.0])
+        self._remaining_checks = MOVING_CHECKS
+
+    def move_to_joint_config(self, joint_config):
+        # The joint configuration is the hoop position.
+        hoop_pose = np.eye(4)
+        hoop_pose[:3, 3] = joint_config[:3]
+        if not self._is_reachable(hoop_pose, self._clock.time):
+            raise ValueError("Joint angles out of limits.")
+        self.moves.append((self._clock.time, hoop_pose))
+        self._joint_angles = JointConfig(np.asarray(joint_config))
         self._remaining_checks = MOVING_CHECKS
 
     def is_in_motion(self):
@@ -767,7 +778,9 @@ def test_rod_d_hoop_moves_once_to_the_start_and_stands_there():
     run = run_rod_d(timed_keys=[(ENTER_TIME, Key.ENTER)])
 
     (waiting_time, waiting_pose), (start_time, _) = run.motion.moves[:2]
-    assert waiting_time == pytest.approx(ENTER_TIME, abs=0.1)
+    # After the search, which ends at once, and the frames of the refined
+    # table motion.
+    assert ENTER_TIME <= waiting_time <= ENTER_TIME + REFINE_TIMEOUT
     assert start_time - waiting_time >= WAIT_MARGIN
     plate = plate_pose_at(start_time)
     expected_x = plate.x + math.cos(plate.heading) * ROD_D_SYNC_X
@@ -857,8 +870,8 @@ def test_rod_d_waiting_pose_out_of_reach_only_in_reality_does_not_move():
 
 def test_rod_d_arrival_after_the_start_returns_home_without_going_down():
     class SlowFirstMove(FakeMotion):
-        def move_to_ik(self, hoop_pose):
-            super().move_to_ik(hoop_pose)
+        def move_to_joint_config(self, joint_config):
+            super().move_to_joint_config(joint_config)
             # The move to the waiting pose takes 100 s.
             self._remaining_checks = round(100.0 / MOTION_POLL_PERIOD)
 
@@ -915,3 +928,36 @@ def test_way_up_out_of_reach_too_long_warns_and_does_not_go_home():
     ]
     assert at_bottom[-1] - at_bottom[0] >= BACK_OUT_HOLD_TIMEOUT
     assert run.robot.home_count == 0
+
+
+def test_rod_d_table_motion_is_refined_before_the_move_to_the_start():
+    run = run_rod_d(timed_keys=[(ENTER_TIME, Key.ENTER)])
+
+    assert any("Table motion refined" in info for info in run.reporter.infos)
+    assert run.robot.home_count == 1
+
+
+def test_rod_d_without_new_frames_goes_on_with_the_measured_motion():
+    run = run_rod_d(
+        timed_keys=[(ENTER_TIME, Key.ENTER)], frames_stop_after=ENTER_TIME
+    )
+
+    assert any(
+        "the table motion is not refined" in info for info in run.reporter.infos
+    )
+    assert min(run.motion.heights()) == pytest.approx(BOTTOM_HEIGHT)
+
+
+def test_rod_d_waiting_pose_of_the_refined_motion_out_of_reach_searches_again():
+    # The search ends at once at ENTER_TIME, the sync point is out of reach
+    # from then on, when the start is retimed.
+    def is_reachable_in_search(pose, time):
+        return time <= ENTER_TIME + 0.1 or pose[2, 3] < ROD_D_SYNC_HEIGHT - 0.01
+
+    run = run_rod_d(
+        timed_keys=[(ENTER_TIME, Key.ENTER), (ENTER_TIME + 5.0, Key.STOP)],
+        is_reachable_in_search=is_reachable_in_search,
+    )
+
+    assert "refined table motion is out of reach" in run.reporter.warnings[0]
+    assert run.motion.moves == []

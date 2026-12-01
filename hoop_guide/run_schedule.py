@@ -69,6 +69,15 @@ the simulation reaches it [s]."""
 READY_FLAG_DELAY = 0.0
 """Time from the robot arriving to the controller reporting it ready [s]."""
 
+# The search of rod D took 105 s on the lab computer on 2026-12-01, 7 times
+# longer than on a laptop, and the plate was 15 deg off its prediction at
+# the start, which came about 130 s after the measurement. Simulated offline
+# at that table position, 8 deg ended the search early in one direction of
+# the table only, 5 deg in both, with runs of 6 to 8 deg.
+GOOD_JOINT_MARGIN = math.radians(5.0)
+"""Joint margin of a run of rod D after which no later start is tried, see
+find_waiting_run_schedules [rad]."""
+
 JOINT_MARGIN_TOLERANCE = math.radians(2.0)
 """Starts whose joint limit margin is at most this much smaller than the
 best one count as equally good, the earliest of them is chosen, because
@@ -232,6 +241,7 @@ def find_waiting_run_schedules(  # noqa: PLR0913
     there longer, and the run goes down and follows the bottom as in
     find_run_schedule. The way back up is not required, the puzzle is solved
     at the bottom and the hoop goes up as far as it can, see PuzzleMode.
+    The search ends after the first start with a run of GOOD_JOINT_MARGIN.
     Which run to take is decided after the search, see choose_waiting_start.
 
     Args:
@@ -287,6 +297,11 @@ def find_waiting_run_schedules(  # noqa: PLR0913
                         schedule=schedule,
                     )
                 )
+        if any(
+            waiting_start.schedule.joint_margin >= GOOD_JOINT_MARGIN
+            for waiting_start in waiting_starts
+        ):
+            break
     return tuple(waiting_starts)
 
 
@@ -377,8 +392,75 @@ def choose_waiting_start(
     )
 
 
+def retime_waiting_start(  # noqa: PLR0913
+    waiting_start: WaitingStart,
+    searched_planner: RodPlanner,
+    planner: RodPlanner,
+    kinematics: Kinematics,
+    *,
+    joint_angles: JointConfig,
+    sent_time: float,
+) -> WaitingStart:
+    """Returns the run moved to the plate heading it was planned for.
+
+    The run was found with the table motion of searched_planner, planner
+    has a more accurate one. The start moves to when the plate has, by the
+    new motion, the heading the old one gave it at the start, the run then
+    goes the same way. When the hoop would not stand WAIT_MARGIN there
+    before it, the start moves by whole turns. The waiting pose and its
+    joint angles are those of the new motion, nearest to the planned ones.
+
+    Args:
+        waiting_start: Run from choose_waiting_start.
+        searched_planner: Path the run was found with.
+        planner: The same path with a more accurate table motion.
+        kinematics: Joint configurations and speeds of the robot.
+        joint_angles: Joint angles now, before the move to the waiting pose
+            [rad].
+        sent_time: time.monotonic when the move to the waiting pose is sent
+            [s].
+
+    Raises:
+        NoJointConfigError: The waiting pose of the new motion is out of
+            reach.
+    """
+    start_time = waiting_start.schedule.start_time
+    planned_heading = searched_planner.table_motion.predict(start_time).heading
+    table_motion = planner.table_motion
+    time_shift = 0.0
+    if table_motion.angular_velocity != 0.0:
+        heading_error = math.remainder(
+            planned_heading - table_motion.predict(start_time).heading,
+            2 * math.pi,
+        )
+        time_shift = heading_error / table_motion.angular_velocity
+    waiting_turn = waiting_start.hoop_turn
+    waiting_pose = planner.get_hoop_pose(
+        start_time + time_shift, _SYNC_INDEX, waiting_turn
+    )
+    waiting_angles = kinematics.choose_joint_config(
+        waiting_pose, waiting_start.joint_angles
+    )
+    check_wrist_bend(waiting_angles)
+    lead_time = control.get_lead_time(
+        control.get_move_time(
+            joint_angles, waiting_angles, kinematics.joint_speeds
+        )
+    )
+    lateness = sent_time + lead_time + WAIT_MARGIN - (start_time + time_shift)
+    if lateness > 0.0:
+        turn_time = get_turn_time(table_motion.angular_velocity)
+        time_shift += math.ceil(lateness / turn_time) * turn_time
+    return dataclasses.replace(
+        _shift(waiting_start, time_shift),
+        hoop_pose=waiting_pose,
+        joint_angles=waiting_angles,
+        lead_time=lead_time,
+    )
+
+
 def _shift(waiting_start: WaitingStart, time_shift: float) -> WaitingStart:
-    """Returns the run time_shift later, a whole number of turns [s]."""
+    """Returns the run time_shift later [s]."""
     schedule = waiting_start.schedule
     return dataclasses.replace(
         waiting_start,

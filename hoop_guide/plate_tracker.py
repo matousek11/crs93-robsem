@@ -55,6 +55,11 @@ class PlateTracker:
         return self._plate_pose
 
     @property
+    def samples(self) -> tuple[tuple[float, PlatePose], ...]:
+        """Exposure times [s] and plate poses the motion is fitted to."""
+        return tuple(self._samples)
+
+    @property
     def motion(self) -> TableMotion | None:
         """Motion fitted to the first PLATE_SAMPLE_COUNT plate poses.
 

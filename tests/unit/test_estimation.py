@@ -7,6 +7,7 @@ from hypothesis import strategies as st
 from hoop_guide.estimation import MIN_SAMPLES
 from hoop_guide.estimation import TableMotion
 from hoop_guide.estimation import fit_table_motion
+from hoop_guide.estimation import refine_table_motion
 from hoop_guide.geometry import get_cosine_and_sine
 from hoop_guide.plate import PlatePose
 
@@ -235,3 +236,58 @@ def test_table_motion_is_rotating_leftwise():
     assert left_motion.is_rotating_leftwise
     assert not right_motion.is_rotating_leftwise
     assert not stopped_motion.is_rotating_leftwise
+
+
+REFINE_CENTER = (0.45, -0.02)
+REFINE_OFFSET = (0.06, 0.0)
+TRUE_ANGULAR_VELOCITY = 0.224  # [rad/s]
+
+
+def turning_samples(times, angular_velocity=TRUE_ANGULAR_VELOCITY):
+    return [
+        (
+            time,
+            pose_on_circle(
+                REFINE_CENTER,
+                REFINE_OFFSET,
+                math.remainder(angular_velocity * time, 2 * math.pi),
+                angular_velocity * time,
+            ),
+        )
+        for time in times
+    ]
+
+
+def test_refine_over_a_gap_of_many_turns_finds_the_angular_velocity():
+    # Measured for 23 s, the motion is 0.9 % slow, new samples come 130 s
+    # later, after more than four turns.
+    measured = turning_samples([0.25 * index for index in range(93)])
+    new = turning_samples([153.0 + 0.25 * index for index in range(10)])
+    slow_motion = TableMotion(
+        center_x=REFINE_CENTER[0],
+        center_y=REFINE_CENTER[1],
+        angular_velocity=0.991 * TRUE_ANGULAR_VELOCITY,
+        t_ref=23.0,
+        pose_ref=measured[-1][1],
+    )
+
+    motion = refine_table_motion(slow_motion, measured + new)
+
+    assert motion.angular_velocity == pytest.approx(
+        TRUE_ANGULAR_VELOCITY, rel=1e-9
+    )
+    later = motion.predict(200.0)
+    assert math.remainder(
+        later.heading - TRUE_ANGULAR_VELOCITY * 200.0, 2 * math.pi
+    ) == pytest.approx(0.0, abs=1e-9)
+    assert motion.center_x == pytest.approx(REFINE_CENTER[0], abs=1e-9)
+    assert motion.center_y == pytest.approx(REFINE_CENTER[1], abs=1e-9)
+
+
+def test_refine_with_too_few_samples_raises():
+    samples = turning_samples([0.0, 1.0])
+    motion = fit_table_motion(turning_samples([0.0, 1.0, 2.0]))
+    assert motion is not None
+
+    with pytest.raises(ValueError, match="At least"):
+        refine_table_motion(motion, samples)

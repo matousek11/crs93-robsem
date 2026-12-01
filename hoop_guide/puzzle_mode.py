@@ -8,6 +8,7 @@ from typing import Protocol
 from typing import Self
 
 from hoop_guide.estimation import TableMotion
+from hoop_guide.estimation import refine_table_motion
 from hoop_guide.keyboard import Key
 from hoop_guide.planning import HoopTurn
 from hoop_guide.planning import Kinematics
@@ -15,6 +16,7 @@ from hoop_guide.planning import NoJointConfigError
 from hoop_guide.planning import RodPlanner
 from hoop_guide.planning import plan_step
 from hoop_guide.plate import PLATE_HEIGHT
+from hoop_guide.plate import PlatePose
 from hoop_guide.plate import estimate_plate_pose
 from hoop_guide.plate_tracker import CAMERA_LATENCY
 from hoop_guide.plate_tracker import PLATE_SAMPLE_COUNT
@@ -31,6 +33,7 @@ from hoop_guide.run_schedule import choose_waiting_start
 from hoop_guide.run_schedule import find_run_schedule
 from hoop_guide.run_schedule import find_waiting_run_schedules
 from hoop_guide.run_schedule import get_turn_time
+from hoop_guide.run_schedule import retime_waiting_start
 from hoop_guide.types import Homography
 from hoop_guide.types import JointConfig
 from hoop_guide.types import Pose
@@ -56,6 +59,16 @@ MOTION_POLL_PERIOD = 0.02
 BACK_OUT_HOLD_TIMEOUT = 30.0
 """Longest time the hoop follows a path point on the way up while the next
 one is out of reach, about one turn of the table [s]."""
+
+# The plate was 15 deg ahead of its prediction at the start of rod D in the
+# lab on 2026-12-01, 130 s after the measurement: the angular velocity was
+# about 0.9 % low.
+REFINE_SAMPLE_COUNT = 10
+"""Number of new plate poses the table motion is refined with before the
+hoop moves to the start of rod D, about 2 s of frames."""
+
+REFINE_TIMEOUT = 5.0
+"""Longest wait for the REFINE_SAMPLE_COUNT plate poses [s]."""
 
 KEY_POLL_PERIOD = 0.02
 """Time between two looks for a key press while the robot stands [s]."""
@@ -95,6 +108,14 @@ class PuzzleMotion(Kinematics, Protocol):
         Raises:
             NoJointConfigError: The pose cannot be reached, nothing is sent
                 to the robot.
+        """
+
+    def move_to_joint_config(self, joint_config: JointConfig) -> None:
+        """Starts a move to the joint angles.
+
+        Raises:
+            ValueError: The joint angles are outside the limits of the robot,
+                nothing is sent.
         """
 
     def is_in_motion(self) -> bool:
@@ -228,6 +249,7 @@ class PuzzleMode:
         self._hoop_turn = HoopTurn()
         self._expected_search_time = INITIAL_SEARCH_TIME
         self._table_motion: TableMotion | None = None
+        self._plate_samples: tuple[tuple[float, PlatePose], ...] = ()
         self._planned_sent_times: dict[tuple[RunPhase, int], float] = {}
 
     def run(self, puzzle: Puzzle) -> None:
@@ -251,12 +273,12 @@ class PuzzleMode:
             self._table_motion = table_motion
             self._planned_sent_times = {}
             planner = RodPlanner(puzzle, table_motion, plate_height)
-            is_started = (
-                self._wait_at_the_start(planner)
-                if puzzle is Puzzle.D
-                else self._synchronize(planner)
-            )
-            if not is_started:
+            if puzzle is Puzzle.D:
+                started_planner = self._wait_at_the_start(planner)
+                if started_planner is None:
+                    return
+                planner = started_planner
+            elif not self._synchronize(planner):
                 return
             last_index = planner.point_count - 1
             reached_index = self._go_down(planner, last_index)
@@ -298,6 +320,7 @@ class PuzzleMode:
                 tracker.update(frame)
                 last_timestamp = frame.timestamp
             self._clock.sleep(FRAME_POLL_PERIOD)
+        self._plate_samples = tracker.samples
         direction = "left" if tracker.motion.is_rotating_leftwise else "right"
         self._info(
             f"The table turns {direction} at"
@@ -373,29 +396,34 @@ class PuzzleMode:
         self._info(f"Going down the rod in {remaining_time:.1f} s.")
         return schedule.start_time
 
-    def _wait_at_the_start(self, planner: RodPlanner) -> bool:
-        """Waits standing at the start of the run, False if stopped.
+    def _wait_at_the_start(self, planner: RodPlanner) -> RodPlanner | None:
+        """Waits standing at the start of the run, None if stopped.
 
-        For rod D. Enter searches for a start, see find_waiting_run_schedules.
-        The hoop then moves at once to where the synchronization point is at
-        the start and stands there until it. The c key while waiting, or an
-        arrival after the start, return the robot home.
+        For rod D. Enter searches for a start, see _find_waiting_start. The
+        hoop then moves at once to the planned joint angles where the
+        synchronization point is at the start and stands there until it. The
+        c key while waiting, or an arrival after the start, return the robot
+        home.
+
+        Returns:
+            The path to go down, with the refined table motion.
         """
         self._info("Press Enter to search for a start, c to stop.")
-        waiting_start: WaitingStart | None = None
-        while waiting_start is None:
+        found: tuple[WaitingStart, RodPlanner] | None = None
+        while found is None:
             key = self._keyboard.poll_key()
             if key is Key.STOP:
                 self._info("Stopped.")
-                return False
+                return None
             if key is Key.ENTER:
-                waiting_start = self._find_waiting_start(planner)
+                found = self._find_waiting_start(planner)
             self._clock.sleep(KEY_POLL_PERIOD)
+        waiting_start, planner = found
         try:
-            self._motion.move_to_ik(waiting_start.hoop_pose)
-        except NoJointConfigError as error:
+            self._motion.move_to_joint_config(waiting_start.joint_angles)
+        except ValueError as error:
             self._warn(f"Waiting pose is out of reach: {error}")
-            return False
+            return None
         self._hoop_turn = waiting_start.hoop_turn
         while self._motion.is_in_motion():
             self._clock.sleep(MOTION_POLL_PERIOD)
@@ -407,21 +435,28 @@ class PuzzleMode:
                 " returning home."
             )
             self._robot.soft_home()
-            return False
+            return None
         while self._clock.now() < start_time:
             if self._keyboard.poll_key() is Key.STOP:
                 self._info("Stopped, returning home.")
                 self._robot.soft_home()
-                return False
+                return None
             self._clock.sleep(KEY_POLL_PERIOD)
-        return True
+        return planner
 
-    def _find_waiting_start(self, planner: RodPlanner) -> WaitingStart | None:
+    def _find_waiting_start(
+        self, planner: RodPlanner
+    ) -> tuple[WaitingStart, RodPlanner] | None:
         """Searches for a start of rod D, None when there is none in time.
 
         Starts are tried for one turn of the table from SEARCH_TIME_MARGIN
         times the time of the previous search after now. The start is chosen
-        when the search has ended, see choose_waiting_start.
+        when the search has ended, see choose_waiting_start. Then the table
+        motion is refined from new frames and the start moved to the plate
+        heading it was planned for, see retime_waiting_start.
+
+        Returns:
+            The run and the path with the refined table motion.
         """
         search_start = self._clock.now()
         turn_time = get_turn_time(
@@ -459,13 +494,92 @@ class PuzzleMode:
                 " again, c to stop."
             )
             return None
+        refined_planner = self._refine_table_motion(
+            planner, waiting_start.schedule.start_time
+        )
+        try:
+            waiting_start = retime_waiting_start(
+                waiting_start,
+                planner,
+                refined_planner,
+                self._motion,
+                joint_angles=self._motion.get_joint_angles(),
+                sent_time=self._clock.now(),
+            )
+        except NoJointConfigError as error:
+            self._warn(
+                "The waiting pose of the refined table motion is out of reach:"
+                f" {error} Press Enter to search again, c to stop."
+            )
+            return None
         self._accept_schedule(waiting_start.schedule, search_time)
         remaining_time = waiting_start.schedule.start_time - self._clock.now()
         self._info(
             "Moving to the start, going down the rod in"
             f" {remaining_time:.1f} s. Press c to stop and return home."
         )
-        return waiting_start
+        return waiting_start, refined_planner
+
+    def _refine_table_motion(
+        self, planner: RodPlanner, start_time: float
+    ) -> RodPlanner:
+        """Returns the path with the table motion refined from new frames.
+
+        Collects REFINE_SAMPLE_COUNT new plate poses within REFINE_TIMEOUT
+        and fits the motion to them and the measured ones, see
+        refine_table_motion. Without them the path is returned unchanged.
+
+        Args:
+            planner: Path with the measured table motion.
+            start_time: time.monotonic of the planned start, for the log
+                [s].
+        """
+        table_motion = self._table_motion
+        if self._frames is None or self._homography is None:
+            return planner
+        if table_motion is None:
+            return planner
+        new_samples: list[tuple[float, PlatePose]] = []
+        deadline = self._clock.now() + REFINE_TIMEOUT
+        last_timestamp: float | None = None
+        while (
+            len(new_samples) < REFINE_SAMPLE_COUNT
+            and self._clock.now() <= deadline
+        ):
+            frame = self._frames.latest
+            if frame is not None and frame.timestamp != last_timestamp:
+                last_timestamp = frame.timestamp
+                plate_pose = estimate_plate_pose(
+                    frame.markers, self._homography
+                )
+                if plate_pose is not None:
+                    new_samples.append(
+                        (frame.timestamp - CAMERA_LATENCY, plate_pose)
+                    )
+            self._clock.sleep(FRAME_POLL_PERIOD)
+        if len(new_samples) < REFINE_SAMPLE_COUNT:
+            self._info(
+                f"The plate was seen in {len(new_samples)} new frames, the"
+                " table motion is not refined."
+            )
+            return planner
+        refined_motion = refine_table_motion(
+            table_motion, (*self._plate_samples, *new_samples)
+        )
+        heading_change = math.remainder(
+            refined_motion.predict(start_time).heading
+            - table_motion.predict(start_time).heading,
+            2 * math.pi,
+        )
+        self._info(
+            "Table motion refined:"
+            f" {abs(refined_motion.angular_velocity):.4f} rad/s instead of"
+            f" {abs(table_motion.angular_velocity):.4f}, the plate at the"
+            f" planned start is {math.degrees(heading_change):+.1f} deg off"
+            " the first prediction."
+        )
+        self._table_motion = refined_motion
+        return planner.with_table_motion(refined_motion)
 
     def _accept_schedule(
         self, schedule: RunSchedule, search_time: float

@@ -1006,3 +1006,25 @@ def test_other_rods_take_the_nearest_turn_that_goes():
     )
 
     assert turn.handle_angle == pytest.approx(0.0)
+
+
+def test_move_to_joint_config_sends_the_joint_angles():
+    robot = FakeRobot()
+    joint_config = JointConfig(np.full(6, 0.2))
+
+    Planning(robot).move_to_joint_config(joint_config)
+
+    np.testing.assert_allclose(robot.commands[0], joint_config)
+
+
+def test_planner_with_another_table_motion_moves_with_it():
+    planner = make_planner(Puzzle.D)
+
+    moved = planner.with_table_motion(TURNING_TABLE)
+
+    assert moved.table_motion is TURNING_TABLE
+    assert moved.point_count == planner.point_count
+    np.testing.assert_allclose(
+        moved.get_hoop_pose(3.0, 2),
+        make_planner(Puzzle.D, TURNING_TABLE).get_hoop_pose(3.0, 2),
+    )

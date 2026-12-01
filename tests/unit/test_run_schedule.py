@@ -13,6 +13,7 @@ from hoop_guide.planning import NoJointConfigError
 from hoop_guide.planning import RodPlanner
 from hoop_guide.plate import PlatePose
 from hoop_guide.rods import Puzzle
+from hoop_guide.run_schedule import GOOD_JOINT_MARGIN
 from hoop_guide.run_schedule import SEARCH_WINDOW
 from hoop_guide.run_schedule import WAIT_MARGIN
 from hoop_guide.run_schedule import WAITING_HANDLE_ANGLE_STEP
@@ -22,6 +23,7 @@ from hoop_guide.run_schedule import choose_waiting_start
 from hoop_guide.run_schedule import find_run_schedule
 from hoop_guide.run_schedule import find_waiting_run_schedules
 from hoop_guide.run_schedule import get_turn_time
+from hoop_guide.run_schedule import retime_waiting_start
 from hoop_guide.types import JointConfig
 from hoop_guide.types import JointSpeeds
 
@@ -241,7 +243,6 @@ def test_schedule_goes_down_waits_at_the_bottom_and_goes_up_in_time():
 
 
 HOME = JointConfig(np.zeros(6))
-SEARCH_END = 3.0  # when the move to the waiting pose is sent [s]
 # Fast enough that the rod passes far around the waiting hoop [rad/s].
 FAST_ANGULAR_VELOCITY = 1.0
 
@@ -271,12 +272,10 @@ def rod_d_planner(
     return RodPlanner(Puzzle.D, motion, PLATE_HEIGHT)
 
 
-# Turn time given to the search, shorter than the turn of the test table to
-# keep the tests fast: starts and the rod are checked only within it [s].
-TEST_TURN_TIME = 12.0
+TABLE_TURN_TIME = 2 * math.pi / ANGULAR_VELOCITY  # [s]
 
 
-def find_all_waiting(planner, kinematics=None, turn_time=TEST_TURN_TIME):
+def find_all_waiting(planner, kinematics=None, turn_time=TABLE_TURN_TIME):
     return find_waiting_run_schedules(
         planner,
         kinematics or FakeKinematics(),
@@ -287,10 +286,10 @@ def find_all_waiting(planner, kinematics=None, turn_time=TEST_TURN_TIME):
     )
 
 
-def find_waiting(planner, kinematics=None, turn_time=TEST_TURN_TIME):
-    """Run chosen when the search ends at SEARCH_END, None without one."""
+def find_waiting(planner, kinematics=None, turn_time=TABLE_TURN_TIME):
+    """Run chosen when the search ends at once, None without one."""
     return choose_waiting_start(
-        find_all_waiting(planner, kinematics, turn_time), SEARCH_END, turn_time
+        find_all_waiting(planner, kinematics, turn_time), 0.0, turn_time
     )
 
 
@@ -302,7 +301,7 @@ def test_waiting_start_leaves_time_to_move_there_and_stand():
             HOME, waiting_start.joint_angles, FakeKinematics().joint_speeds
         )
     )
-    earliest_start = SEARCH_END + lead_time + WAIT_MARGIN
+    earliest_start = lead_time + WAIT_MARGIN
     assert waiting_start.lead_time == pytest.approx(lead_time)
     assert (
         earliest_start
@@ -370,11 +369,26 @@ def test_waiting_start_with_low_points_never_reachable_is_none():
     assert find_all_waiting(rod_d_planner(), kinematics) == ()
 
 
-def test_waiting_starts_are_found_from_now_on_earliest_first():
+def test_search_ends_at_the_first_start_with_a_good_run():
+    # The fake joints are far from their limits, every run is good.
     waiting_starts = find_all_waiting(rod_d_planner())
 
+    start_times = {w.schedule.start_time for w in waiting_starts}
+    assert len(start_times) == 1
+    assert (
+        min(w.schedule.joint_margin for w in waiting_starts)
+        >= GOOD_JOINT_MARGIN
+    )
+
+
+def test_search_goes_on_while_no_run_is_good():
+    # The wrist is just bent enough, every run has a small joint margin.
+    kinematics = FakeKinematics(wrist_bend=lambda pose: MIN_WRIST_BEND + 0.05)
+
+    waiting_starts = find_all_waiting(rod_d_planner(), kinematics)
+
     start_times = [w.schedule.start_time for w in waiting_starts]
-    assert start_times[0] < SEARCH_END + WAIT_MARGIN + 1.0
+    assert len(set(start_times)) > 1
     assert np.all(np.diff(start_times) >= 0)
 
 
@@ -389,15 +403,15 @@ def test_passed_waiting_start_is_moved_by_whole_turns():
     waiting_starts = find_all_waiting(rod_d_planner())
     last_start = waiting_starts[-1].schedule.start_time
 
-    chosen = choose_waiting_start(waiting_starts, last_start, TEST_TURN_TIME)
+    chosen = choose_waiting_start(waiting_starts, last_start, TABLE_TURN_TIME)
 
     assert chosen is not None
     original = next(
         w for w in waiting_starts if w.joint_angles is chosen.joint_angles
     )
     time_shift = chosen.schedule.start_time - original.schedule.start_time
-    assert time_shift / TEST_TURN_TIME == pytest.approx(
-        round(time_shift / TEST_TURN_TIME)
+    assert time_shift / TABLE_TURN_TIME == pytest.approx(
+        round(time_shift / TABLE_TURN_TIME)
     )
     assert time_shift > 0.0
     assert chosen.schedule.start_time >= last_start + WAIT_MARGIN
@@ -456,3 +470,85 @@ def test_waiting_search_tries_starts_for_one_turn():
     start_times = [w.schedule.start_time for w in waiting_starts]
     assert min(start_times) >= 5.0
     assert max(start_times) <= 8.0
+
+
+def faster_planner(planner, factor):
+    motion = planner.table_motion
+    return planner.with_table_motion(
+        TableMotion(
+            center_x=motion.center_x,
+            center_y=motion.center_y,
+            angular_velocity=factor * motion.angular_velocity,
+            t_ref=motion.t_ref,
+            pose_ref=motion.pose_ref,
+        )
+    )
+
+
+def test_retimed_start_has_the_planned_plate_heading():
+    planner = rod_d_planner()
+    waiting_start = find_waiting(planner)
+    refined = faster_planner(planner, 1.05)
+
+    retimed = retime_waiting_start(
+        waiting_start,
+        planner,
+        refined,
+        FakeKinematics(),
+        joint_angles=HOME,
+        sent_time=0.0,
+    )
+
+    start_time = waiting_start.schedule.start_time
+    new_start = retimed.schedule.start_time
+    planned_heading = planner.table_motion.predict(start_time).heading
+    new_heading = refined.table_motion.predict(new_start).heading
+    assert math.remainder(
+        new_heading - planned_heading, 2 * math.pi
+    ) == pytest.approx(0.0, abs=1e-9)
+    assert new_start != pytest.approx(start_time)
+    np.testing.assert_allclose(
+        retimed.hoop_pose,
+        refined.get_hoop_pose(new_start, 0, retimed.hoop_turn),
+    )
+    time_shift = new_start - start_time
+    assert retimed.schedule.steps[0].sent_time == pytest.approx(
+        waiting_start.schedule.steps[0].sent_time + time_shift
+    )
+
+
+def test_retimed_start_too_soon_moves_by_a_turn():
+    planner = rod_d_planner()
+    waiting_start = find_waiting(planner)
+    start_time = waiting_start.schedule.start_time
+
+    retimed = retime_waiting_start(
+        waiting_start,
+        planner,
+        planner,
+        FakeKinematics(),
+        joint_angles=HOME,
+        sent_time=start_time,
+    )
+
+    assert retimed.schedule.start_time == pytest.approx(
+        start_time + TABLE_TURN_TIME
+    )
+
+
+def test_retimed_start_of_a_standing_table_keeps_its_time():
+    planner = rod_d_planner(angular_velocity=0.0)
+    waiting_start = find_waiting(planner, turn_time=math.inf)
+
+    retimed = retime_waiting_start(
+        waiting_start,
+        planner,
+        planner,
+        FakeKinematics(),
+        joint_angles=HOME,
+        sent_time=0.0,
+    )
+
+    assert retimed.schedule.start_time == pytest.approx(
+        waiting_start.schedule.start_time
+    )

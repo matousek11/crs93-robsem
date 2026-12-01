@@ -268,6 +268,18 @@ class Planning:
         # 5. move robot to new configurations
         self.robot.set_joint_angles(picked_config)
 
+    def move_to_joint_config(self, joint_config: JointConfig) -> None:
+        """Starts a move to the joint angles and returns at once.
+
+        For a configuration chosen before by choose_joint_config or
+        get_joint_configs, so the move ends in the branch that was planned.
+
+        Raises:
+            ValueError: The joint angles are outside the limits of the robot,
+                nothing is sent.
+        """
+        self.robot.set_joint_angles(joint_config)
+
     @property
     def joint_speeds(self) -> JointSpeeds:
         """Speeds of the joints in a move [rad/s]."""
@@ -401,6 +413,15 @@ class RodPlanner:
         sync_point = points[0] - SYNC_DISTANCE * tangents[0]
         self._points = PlatePoints3D(np.vstack([sync_point, points]))
         self._tangents = PlateDirections3D(np.vstack([tangents[0], tangents]))
+
+    @property
+    def table_motion(self) -> TableMotion:
+        """Motion of the table the path moves with."""
+        return self._table_motion
+
+    def with_table_motion(self, table_motion: TableMotion) -> "RodPlanner":
+        """Returns the same path moving with another table motion."""
+        return RodPlanner(self._puzzle, table_motion, self._plate_height)
 
     @property
     def point_count(self) -> int:
