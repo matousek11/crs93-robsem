@@ -34,6 +34,19 @@ Tangents are averaged over three neighbouring points, so this also sets how
 long the hoop takes to turn in a bend of the rod: two steps.
 """
 
+# Decided on 2026-12-01 from the start search of rod D at the lab table
+# position, simulated offline: fewer steps spend less of the 28 s turn of
+# the table on MOVE_OVERHEAD, and together with MARGIN_TURN_WINDOW the joint
+# margin of the chosen run went from 0 to 4.5 and 8.5 deg in the two
+# directions of the table.
+ROD_PATH_STEPS: dict[Puzzle, float] = {Puzzle.D: 0.03}
+"""Distance between neighbouring path points of the rods that differ from
+PATH_STEP [m]."""
+
+ROD_POINT_STEP = 0.01
+"""Distance between neighbouring rod points the waiting hoop is checked
+against, see RodPlanner.get_rod_points [m]."""
+
 SYNC_DISTANCE = 0.05
 """Distance of the synchronization point from the free end of the rod, along
 the first segment of the rod [m]."""
@@ -56,6 +69,14 @@ MAX_TILT = math.radians(10.0)
 TILT_DIRECTION_STEP = math.radians(45.0)
 """Spacing of the directions the hoop axis may tilt to [rad]."""
 
+MARGIN_TURN_WINDOW = math.radians(20.0)
+"""How much more than the nearest turn that goes a turn may change and
+still be chosen for its joint margin, see choose_hoop_turn [rad]."""
+
+MARGIN_TURN_PUZZLES = frozenset({Puzzle.D})
+"""Rods whose hoop turn is chosen for its joint margin within
+MARGIN_TURN_WINDOW, the others take the nearest turn that goes."""
+
 TILT_CHANGE_COST = math.radians(15.0)
 """How much a change of the tilt or its direction counts against keeping
 it, in the order the turns are tried, as a turn of the handle by this angle
@@ -73,6 +94,18 @@ MIN_WRIST_BEND = math.radians(10.0)
 At zero the axes of joints 4 and 6 line up, the wrist singularity. Near it
 those two joints turn far for a small move of the hoop.
 """
+
+ROLL_JOINTS = (3, 5)
+"""Indices of joints 4 and 6, which turn the wrist and the flange about
+their own axes."""
+
+# Seen in the lab on 2026-12-01 on rod C: joint 6 was sent from 175 to 180
+# deg, the step took 2.9 s instead of 0.55 s, after it the controller
+# reported the joint near -180 deg, and the hoop turned a full turn on the
+# rod. The cause in the controller is not known.
+MAX_ROLL_ANGLE = math.radians(170.0)
+"""Largest angle of joints 4 and 6 from zero, inside their ranges of about
+180 deg [rad]."""
 
 ARRIVAL_TOLERANCE = 0.02
 """Two estimates of the arrival of a step closer than this agree [s]."""
@@ -129,6 +162,9 @@ class Kinematics(Protocol):
                 joint limits.
         """
 
+    def get_joint_configs(self, hoop_pose: Pose) -> list[JointConfig]:
+        """Returns every reaching configuration, empty when there is none."""
+
 
 class JointFlipError(RuntimeError):
     """Raised when a step changes a joint by more than MAX_JOINT_STEP."""
@@ -145,6 +181,21 @@ def get_wrist_margin(joint_angles: JointConfig) -> float:
     negative when the wrist is too near its singularity.
     """
     return abs(float(joint_angles[WRIST_BEND_JOINT])) - MIN_WRIST_BEND
+
+
+def get_joint_margin(
+    joint_angles: JointConfig, joint_limits: tuple[JointConfig, JointConfig]
+) -> float:
+    """Returns how far the joints are from where they must not get [rad].
+
+    The smaller of the smallest distance of a joint from its limit and of
+    the distance of the wrist from its singularity, see get_wrist_margin.
+    """
+    lowest, highest = joint_limits
+    limit_margin = float(
+        np.min(np.minimum(joint_angles - lowest, highest - joint_angles))
+    )
+    return min(limit_margin, get_wrist_margin(joint_angles))
 
 
 def check_wrist_bend(joint_angles: JointConfig) -> None:
@@ -224,8 +275,16 @@ class Planning:
 
     @property
     def joint_limits(self) -> tuple[JointConfig, JointConfig]:
-        """Lowest and highest angle of every joint [rad]."""
-        return self.robot.joint_limits
+        """Lowest and highest angle of every joint [rad].
+
+        Those of the robot, joints 4 and 6 at most MAX_ROLL_ANGLE from zero.
+        """
+        lowest, highest = self.robot.joint_limits
+        lowest, highest = lowest.copy(), highest.copy()
+        for joint_index in ROLL_JOINTS:
+            lowest[joint_index] = max(lowest[joint_index], -MAX_ROLL_ANGLE)
+            highest[joint_index] = min(highest[joint_index], MAX_ROLL_ANGLE)
+        return JointConfig(lowest), JointConfig(highest)
 
     def get_joint_angles(self) -> JointConfig:
         """Returns the joint angles measured by the controller."""
@@ -236,9 +295,8 @@ class Planning:
     ) -> JointConfig:
         """Returns the reaching configuration nearest to the joint angles.
 
-        Of the joint configurations within the joint limits that keep the
-        robot and the hoop above the table (CollisionCheck), the one with the
-        smallest mean absolute change from joint_angles.
+        Of get_joint_configs, the one with the smallest mean absolute change
+        from joint_angles.
 
         Args:
             hoop_pose: Target pose of the hoop in the robot frame.
@@ -248,39 +306,36 @@ class Planning:
             NoJointConfigError: The pose is out of reach, or only beyond the
                 joint limits or below the table.
         """
-        # 1. get available configurations from crs library
-        flange_pose = self.hoop_mount.to_flange_pose(hoop_pose)
-        possible_configs = self.robot.get_ik_options(flange_pose)
-
-        # 2. cut-off configurations beyond the joint limits and below the
-        # table, see CollisionCheck
-        # TODO: cut-off configurations that hit the rod too
-        possible_configs = [
-            config
-            for config in possible_configs
-            if self.robot.is_in_limits(config)
-            and self.collision_check.is_free(config, hoop_pose)
-        ]
-
-        # 3. stop when no config remained
-        if len(possible_configs) == 0:
+        possible_configs = self.get_joint_configs(hoop_pose)
+        if not possible_configs:
             raise NoJointConfigError(
                 "No joint configuration reaches the hoop pose."
             )
+        return min(
+            possible_configs,
+            key=lambda config: float(np.mean(np.abs(config - joint_angles))),
+        )
 
-        # 4. find the configuration with the smallest average change per joint
-        curr_config = joint_angles
-        avg_change = []
-        for possible_config in possible_configs:
-            new_conf_change_sum = 0.0
-            for new_joint, curr_joint in zip(
-                possible_config, curr_config, strict=True
-            ):
-                new_conf_change_sum += abs(new_joint - curr_joint)
+    def get_joint_configs(self, hoop_pose: Pose) -> list[JointConfig]:
+        """Returns every configuration that reaches the hoop pose.
 
-            avg_change.append(new_conf_change_sum / len(curr_config))
+        Those of the inverse kinematics within the joint limits of the robot,
+        joints 4 and 6 at most MAX_ROLL_ANGLE from zero, that keep the robot
+        and the hoop above the table (CollisionCheck), empty when there is
+        none.
 
-        return possible_configs[avg_change.index(min(avg_change))]
+        Args:
+            hoop_pose: Target pose of the hoop in the robot frame.
+        """
+        flange_pose = self.hoop_mount.to_flange_pose(hoop_pose)
+        # TODO: cut off configurations that hit the rod too.
+        return [
+            config
+            for config in self.robot.get_ik_options(flange_pose)
+            if self.robot.is_in_limits(config)
+            and np.all(np.abs(config[list(ROLL_JOINTS)]) <= MAX_ROLL_ANGLE)
+            and self.collision_check.is_free(config, hoop_pose)
+        ]
 
     def get_hoop_pose(self) -> Pose:
         """Returns the hoop pose computed from the measured joint angles."""
@@ -294,8 +349,8 @@ class Planning:
 class RodPlanner:
     """Hoop path along a rod of the rotating plate.
 
-    The path is computed once in the plate frame: points every PATH_STEP from
-    the synchronization point down to STOP_HEIGHT, with tangents averaged
+    The path is computed once in the plate frame: points every path_step
+    from the synchronization point down to STOP_HEIGHT, with tangents averaged
     over three neighbouring points. An update moves the path with the
     predicted plate pose. The planner keeps no state between updates.
 
@@ -312,6 +367,13 @@ class RodPlanner:
         plate_height: Height of the plate top surface above the robot base
             [m].
 
+    Attributes:
+        path_step: Distance between neighbouring path points, PATH_STEP or
+            the one in ROD_PATH_STEPS [m].
+        turn_window: How much more than the nearest turn that goes a turn
+            chosen for its joint margin may change, MARGIN_TURN_WINDOW for
+            MARGIN_TURN_PUZZLES, else 0, see choose_hoop_turn [rad].
+
     Raises:
         ValueError: plate_height is not finite.
         NotImplementedError: The rod of the puzzle has no model.
@@ -325,7 +387,14 @@ class RodPlanner:
         self._table_motion = table_motion
         self._plate_height = plate_height
         self._puzzle = puzzle
-        rod_points, rod_tangents = rod_centerline(puzzle, PATH_STEP)
+        self.path_step: float = ROD_PATH_STEPS.get(puzzle, PATH_STEP)
+        self.turn_window: float = (
+            MARGIN_TURN_WINDOW if puzzle in MARGIN_TURN_PUZZLES else 0.0
+        )
+        self._rod_points = PlatePoints3D(
+            rod_centerline(puzzle, ROD_POINT_STEP)[0]
+        )
+        rod_points, rod_tangents = rod_centerline(puzzle, self.path_step)
         points, tangents = _cut_at_stop_height(
             rod_points, _average_neighbours(rod_tangents)
         )
@@ -358,16 +427,16 @@ class RodPlanner:
         return self._get_hoop_poses(target_time, start_index, self.point_count)
 
     def get_rod_points(self, target_time: float) -> Points3D:
-        """Returns the path points on the rod, for a moment.
+        """Returns the points of the rod centerline, for a moment.
 
-        From the free end down to STOP_HEIGHT, without the synchronization
-        point, at most PATH_STEP apart, in the robot frame [m].
+        From the free end down to the plate, at most ROD_POINT_STEP apart, in
+        the robot frame [m].
 
         Args:
             target_time: time.monotonic at which the points hold [s].
         """
         return plate_to_robot_points(
-            PlatePoints3D(self._points[1:]),
+            self._rod_points,
             self._table_motion.predict(target_time),
             self._plate_height,
         )
@@ -553,16 +622,27 @@ def choose_hoop_turn(  # noqa: PLR0913
     previous_turn: HoopTurn,
     can_flip: bool = False,
 ) -> tuple[HoopTurn, JointConfig]:
-    """Returns the hoop turn nearest to the previous one that goes.
+    """Returns the hoop turn that goes, near the previous one.
 
     The previous turn is tried first. Then the handle angles HANDLE_ANGLE_STEP
     apart on both sides, the tilts of 0 and MAX_TILT and the tilt directions
     TILT_DIRECTION_STEP apart, ordered by how far they are from the previous
-    turn: the change of the handle angle plus the change of the tilt, plus
-    TILT_CHANGE_COST when the tilt or its direction changes. A turn goes
-    when a joint configuration within the limits and above the table
-    reaches the pose, the wrist is not near its singularity (MIN_WRIST_BEND)
-    and no joint changes by more than MAX_JOINT_STEP from joint_angles.
+    turn, the change: the change of the handle angle plus the change of the
+    tilt, plus TILT_CHANGE_COST when the tilt or its direction changes. A
+    turn goes when a joint configuration within the limits and above the
+    table reaches the pose, the wrist is not near its singularity
+    (MIN_WRIST_BEND) and no joint changes by more than MAX_JOINT_STEP from
+    joint_angles.
+
+    The nearest turn that goes is taken, unless the planner has a
+    turn_window. Then of the turns that go and change at most turn_window
+    more than it, the one with the largest joint margin (get_joint_margin)
+    is taken, of equal margins the one that changes less. Taking the
+    nearest turn kept the hoop turned until a joint got to its limit, the
+    runs of rod D had no joint margin left. A penalty on the change of 0.05
+    or 0.1 rad of margin per rad of change gave less margin in the offline
+    start search of 2026-12-01. The move from home (can_flip) takes the
+    nearest turn.
 
     Args:
         planner: Path of the hoop.
@@ -583,8 +663,14 @@ def choose_hoop_turn(  # noqa: PLR0913
         ValueError: The planner cannot give a pose for the point.
     """
     hoop_pose = planner.get_hoop_pose(time, index)
+    turn_window = 0.0 if can_flip else planner.turn_window
+    joint_limits = kinematics.joint_limits
     last_error: Exception | None = None
-    for hoop_turn in _nearest_turns_first(previous_turn):
+    nearest_change: float | None = None
+    best: tuple[float, HoopTurn, JointConfig] | None = None
+    for change, hoop_turn in _nearest_turns_first(previous_turn):
+        if nearest_change is not None and change > nearest_change + turn_window:
+            break
         try:
             target_angles = kinematics.choose_joint_config(
                 turn_hoop(hoop_pose, hoop_turn), joint_angles
@@ -595,38 +681,57 @@ def choose_hoop_turn(  # noqa: PLR0913
         except (NoJointConfigError, JointFlipError) as error:
             last_error = error
             continue
-        return hoop_turn, target_angles
-    raise NoJointConfigError(
-        f"No hoop turn reaches path point {index}: {last_error}"
-    )
+        if turn_window == 0.0:
+            return hoop_turn, target_angles
+        if nearest_change is None:
+            nearest_change = change
+        joint_margin = get_joint_margin(target_angles, joint_limits)
+        if best is None or joint_margin > best[0]:
+            best = (joint_margin, hoop_turn, target_angles)
+    if best is None:
+        raise NoJointConfigError(
+            f"No hoop turn reaches path point {index}: {last_error}"
+        )
+    return best[1], best[2]
 
 
-def _nearest_turns_first(previous_turn: HoopTurn) -> Iterator[HoopTurn]:
-    """Yields all hoop turns, nearest to previous_turn first."""
+def _nearest_turns_first(
+    previous_turn: HoopTurn,
+) -> Iterator[tuple[float, HoopTurn]]:
+    """Yields all hoop turns, nearest to previous_turn first.
+
+    Each with its change from previous_turn, see choose_hoop_turn [rad].
+    """
     is_tilted = previous_turn.tilt > 0.0
-    for handle_steps, tilt, direction_steps in _turn_changes(is_tilted):
+    for change, handle_steps, tilt, direction_steps in _turn_changes(is_tilted):
         tilt_direction = (
             previous_turn.tilt_direction if is_tilted else 0.0
         ) + direction_steps * TILT_DIRECTION_STEP
-        yield HoopTurn(
-            handle_angle=math.remainder(
-                previous_turn.handle_angle + handle_steps * HANDLE_ANGLE_STEP,
-                2 * math.pi,
+        yield (
+            change,
+            HoopTurn(
+                handle_angle=math.remainder(
+                    previous_turn.handle_angle
+                    + handle_steps * HANDLE_ANGLE_STEP,
+                    2 * math.pi,
+                ),
+                tilt=tilt,
+                tilt_direction=math.remainder(tilt_direction, 2 * math.pi)
+                if tilt
+                else 0.0,
             ),
-            tilt=tilt,
-            tilt_direction=math.remainder(tilt_direction, 2 * math.pi)
-            if tilt
-            else 0.0,
         )
 
 
 @functools.cache
-def _turn_changes(is_tilted: bool) -> tuple[tuple[int, float, int], ...]:
+def _turn_changes(
+    is_tilted: bool,
+) -> tuple[tuple[float, int, float, int], ...]:
     """Returns the changes from a turn, the nearest first.
 
-    Each change is the number of HANDLE_ANGLE_STEP to add to the handle
-    angle, the new tilt and the number of TILT_DIRECTION_STEP to add to the
-    tilt direction. Sorted by the cost described in choose_hoop_turn.
+    Each change is its size described in choose_hoop_turn [rad], the number
+    of HANDLE_ANGLE_STEP to add to the handle angle, the new tilt and the
+    number of TILT_DIRECTION_STEP to add to the tilt direction.
     """
     half_turn_steps = round(math.pi / HANDLE_ANGLE_STEP)
     handle_steps = range(-half_turn_steps + 1, half_turn_steps + 1)
@@ -650,10 +755,7 @@ def _turn_changes(is_tilted: bool) -> tuple[tuple[int, float, int], ...]:
             cost = abs(steps) * HANDLE_ANGLE_STEP + tilt_cost
             changes.append((cost, steps, tilt, direction_steps))
     changes.sort(key=lambda change: change[0])
-    return tuple(
-        (steps, tilt, direction_steps)
-        for _, steps, tilt, direction_steps in changes
-    )
+    return tuple(changes)
 
 
 def _rotation_about_z(angle: float) -> NDArray[np.float64]:

@@ -13,10 +13,14 @@ from hoop_guide.estimation import TableMotion
 from hoop_guide.models.hoop_mount import FLANGE_TO_HOOP
 from hoop_guide.planning import ARRIVAL_TOLERANCE
 from hoop_guide.planning import HANDLE_ANGLE_STEP
+from hoop_guide.planning import MARGIN_TURN_WINDOW
 from hoop_guide.planning import MAX_JOINT_STEP
+from hoop_guide.planning import MAX_ROLL_ANGLE
 from hoop_guide.planning import MAX_TILT
 from hoop_guide.planning import MIN_WRIST_BEND
 from hoop_guide.planning import PATH_STEP
+from hoop_guide.planning import ROD_POINT_STEP
+from hoop_guide.planning import ROLL_JOINTS
 from hoop_guide.planning import SYNC_DISTANCE
 from hoop_guide.planning import TILT_DIRECTION_STEP
 from hoop_guide.planning import WRIST_BEND_JOINT
@@ -206,16 +210,65 @@ def test_chosen_config_is_the_option_nearest_to_the_given_angles():
     np.testing.assert_allclose(config, near_given)
 
 
-def test_joint_speeds_limits_and_angles_are_the_robot_ones():
+def test_joint_speeds_and_angles_are_the_robot_ones():
     robot = FakeRobot()
     planning = Planning(robot)
 
     np.testing.assert_allclose(planning.joint_speeds, robot.joint_speeds)
-    for planning_limit, robot_limit in zip(
-        planning.joint_limits, robot.joint_limits, strict=True
-    ):
-        np.testing.assert_allclose(planning_limit, robot_limit)
     np.testing.assert_allclose(planning.get_joint_angles(), START_JOINT_ANGLES)
+
+
+def test_joint_limits_are_the_robot_ones_with_roll_joints_narrowed():
+    robot = FakeRobot()
+
+    lowest, highest = Planning(robot).joint_limits
+
+    robot_lowest, robot_highest = robot.joint_limits
+    other_joints = [0, 1, 2, 4]
+    np.testing.assert_allclose(lowest[other_joints], robot_lowest[other_joints])
+    np.testing.assert_allclose(
+        highest[other_joints], robot_highest[other_joints]
+    )
+    np.testing.assert_allclose(lowest[list(ROLL_JOINTS)], -MAX_ROLL_ANGLE)
+    np.testing.assert_allclose(highest[list(ROLL_JOINTS)], MAX_ROLL_ANGLE)
+
+
+class WideRangeRobot(FakeRobot):
+    """Robot whose joints all turn up to WIDE_JOINT_LIMIT."""
+
+    def is_in_limits(self, joint_config):
+        return bool(np.all(np.abs(joint_config) <= WIDE_JOINT_LIMIT))
+
+
+WIDE_JOINT_LIMIT = 4.0  # beyond MAX_ROLL_ANGLE [rad]
+
+
+@pytest.mark.parametrize("joint_index", ROLL_JOINTS, ids=["joint_4", "joint_6"])
+def test_move_to_ik_skips_an_option_with_a_roll_joint_near_half_a_turn(
+    joint_index,
+):
+    near_half_turn = np.array(START_JOINT_ANGLES)
+    near_half_turn[joint_index] = MAX_ROLL_ANGLE + 0.01
+    within_range = np.full(6, -0.9)
+    robot = WideRangeRobot([near_half_turn, within_range])
+
+    Planning(robot).move_to_ik(HOOP_POSE)
+
+    np.testing.assert_allclose(robot.commands[0], within_range)
+
+
+def test_joint_configs_are_every_option_that_goes():
+    beyond_limits = np.full(6, 2 * JOINT_LIMIT)
+    hits_the_table = np.full(6, 0.5)
+    first, second = np.full(6, -0.9), np.full(6, 0.9)
+    robot = FakeRobot(
+        [first, beyond_limits, hits_the_table, second],
+        low_configs=[hits_the_table],
+    )
+
+    joint_configs = Planning(robot).get_joint_configs(HOOP_POSE)
+
+    np.testing.assert_allclose(joint_configs, [first, second])
 
 
 def test_get_hoop_pose_is_the_measured_flange_pose_moved_to_the_hoop():
@@ -327,12 +380,22 @@ def test_path_ends_on_the_rod_at_the_stop_height(puzzle, rod_x_at_stop_height):
     "puzzle", [Puzzle.A1, Puzzle.B, Puzzle.C, Puzzle.D], ids=lambda p: p.value
 )
 def test_points_on_the_rod_are_at_most_one_step_apart(puzzle):
-    hoop_poses = make_planner(puzzle).update(0.0, 0)
+    planner = make_planner(puzzle)
+    hoop_poses = planner.update(0.0, 0)
 
     on_rod = np.array([position(hoop_pose) for hoop_pose in hoop_poses[1:]])
     distances = np.linalg.norm(np.diff(on_rod, axis=0), axis=1)
 
-    assert distances.max() <= PATH_STEP + 1e-12
+    assert distances.max() <= planner.path_step + 1e-12
+
+
+@pytest.mark.parametrize(
+    ("puzzle", "path_step"),
+    [(Puzzle.A1, PATH_STEP), (Puzzle.C, PATH_STEP), (Puzzle.D, 0.03)],
+    ids=["A1", "C", "D"],
+)
+def test_path_step_of_rod_d_is_longer(puzzle, path_step):
+    assert make_planner(puzzle).path_step == pytest.approx(path_step)
 
 
 def test_rod_d_sync_point_is_before_the_horizontal_free_tip():
@@ -354,16 +417,20 @@ def test_rod_d_sync_point_is_before_the_horizontal_free_tip():
 @pytest.mark.parametrize(
     "puzzle", [Puzzle.A1, Puzzle.B, Puzzle.D], ids=lambda p: p.value
 )
-def test_rod_points_are_the_hoop_centers_on_the_rod(puzzle):
+def test_rod_points_run_densely_from_the_free_end_to_the_plate(puzzle):
     planner = make_planner(puzzle, TURNING_TABLE)
     target_time = 2.0
 
     rod_points = planner.get_rod_points(target_time)
 
-    hoop_centers = [
-        position(hoop_pose) for hoop_pose in planner.update(target_time, 1)
-    ]
-    np.testing.assert_allclose(rod_points, hoop_centers, atol=1e-12)
+    free_end = position(planner.get_hoop_pose(target_time, 1))
+    plate = TURNING_TABLE.predict(target_time)
+    np.testing.assert_allclose(rod_points[0], free_end, atol=1e-12)
+    np.testing.assert_allclose(
+        rod_points[-1], (plate.x, plate.y, PLATE_HEIGHT), atol=1e-12
+    )
+    distances = np.linalg.norm(np.diff(rod_points, axis=0), axis=1)
+    assert distances.max() <= ROD_POINT_STEP + 1e-12
 
 
 def test_rod_d_handle_rotates_with_plate_without_flipping():
@@ -556,6 +623,12 @@ class FakeKinematics:
     @property
     def joint_limits(self):
         return JointConfig(np.full(6, -10.0)), JointConfig(np.full(6, 10.0))
+
+    def get_joint_configs(self, hoop_pose):
+        try:
+            return [self.choose_joint_config(hoop_pose, None)]
+        except NoJointConfigError:
+            return []
 
     def choose_joint_config(self, hoop_pose, joint_angles):
         self.tried_handles.append(handle(hoop_pose).copy())
@@ -858,3 +931,78 @@ def test_tilt_and_its_direction_are_kept_while_they_go():
     assert turn.tilt == pytest.approx(MAX_TILT)
     assert turn.tilt_direction == pytest.approx(TILT_DIRECTION_STEP)
     assert turn.handle_angle == pytest.approx(0.2)
+
+
+def bend_grows_with_handle_angle(bonus_from=None):
+    """Wrist bend of FakeKinematics at the free end of rod D.
+
+    There the handle angle turns the handle from the plate y axis toward
+    down, so the bend grows with the angle. From bonus_from on it is much
+    larger.
+    """
+
+    def wrist_bend(pose):
+        handle_angle = math.asin(float(np.clip(-pose[2, 0], -1.0, 1.0)))
+        if bonus_from is not None and handle_angle >= bonus_from - 1e-9:
+            return 5.0
+        return 1.0 + handle_angle
+
+    return wrist_bend
+
+
+def choose_at_the_free_end(planner, wrist_bend, can_flip=False):
+    turn, _ = choose_hoop_turn(
+        planner,
+        FakeKinematics(wrist_bend=wrist_bend),
+        1,
+        0.0,
+        JointConfig(np.r_[0.0, 1.0, 0.0, 0.0, 1.0, 0.0]),
+        previous_turn=HoopTurn(),
+        can_flip=can_flip,
+    )
+    return turn
+
+
+def test_rod_d_turn_with_more_joint_margin_within_the_window_is_chosen():
+    turn = choose_at_the_free_end(
+        make_planner(Puzzle.D), bend_grows_with_handle_angle()
+    )
+
+    assert turn.handle_angle == pytest.approx(MARGIN_TURN_WINDOW)
+
+
+def test_rod_d_turn_beyond_the_window_is_not_chosen():
+    beyond = MARGIN_TURN_WINDOW + HANDLE_ANGLE_STEP
+    turn = choose_at_the_free_end(
+        make_planner(Puzzle.D), bend_grows_with_handle_angle(beyond)
+    )
+
+    assert turn.handle_angle == pytest.approx(MARGIN_TURN_WINDOW)
+
+
+def test_rod_d_move_from_home_takes_the_nearest_turn():
+    turn = choose_at_the_free_end(
+        make_planner(Puzzle.D), bend_grows_with_handle_angle(), can_flip=True
+    )
+
+    assert turn.handle_angle == pytest.approx(0.0)
+
+
+def test_equal_margins_keep_the_previous_turn():
+    turn = choose_at_the_free_end(make_planner(Puzzle.D), lambda pose: 1.0)
+
+    assert turn.handle_angle == pytest.approx(0.0)
+
+
+def test_other_rods_take_the_nearest_turn_that_goes():
+    turn, _ = choose_hoop_turn(
+        make_planner(Puzzle.A1),
+        # More margin with the handle away from the base, all bends go.
+        FakeKinematics(wrist_bend=lambda pose: 2.0 + pose[0, 0]),
+        3,
+        0.0,
+        angles_toward_base(),
+        previous_turn=HoopTurn(),
+    )
+
+    assert turn.handle_angle == pytest.approx(0.0)

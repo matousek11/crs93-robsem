@@ -15,11 +15,13 @@ from hoop_guide.plate import PlatePose
 from hoop_guide.rods import Puzzle
 from hoop_guide.run_schedule import SEARCH_WINDOW
 from hoop_guide.run_schedule import WAIT_MARGIN
+from hoop_guide.run_schedule import WAITING_HANDLE_ANGLE_STEP
 from hoop_guide.run_schedule import WAITING_SEARCH_STEP
 from hoop_guide.run_schedule import RunPhase
 from hoop_guide.run_schedule import choose_waiting_start
 from hoop_guide.run_schedule import find_run_schedule
 from hoop_guide.run_schedule import find_waiting_run_schedules
+from hoop_guide.run_schedule import get_turn_time
 from hoop_guide.types import JointConfig
 from hoop_guide.types import JointSpeeds
 
@@ -64,6 +66,12 @@ class FakeKinematics:
         lowest = np.full(6, -math.inf)
         lowest[0] = self._lowest_x
         return JointConfig(lowest), JointConfig(np.full(6, math.inf))
+
+    def get_joint_configs(self, hoop_pose):
+        try:
+            return [self.choose_joint_config(hoop_pose, None)]
+        except NoJointConfigError:
+            return []
 
     def choose_joint_config(self, hoop_pose, joint_angles):
         if not self._is_reachable(hoop_pose):
@@ -263,16 +271,26 @@ def rod_d_planner(
     return RodPlanner(Puzzle.D, motion, PLATE_HEIGHT)
 
 
-def find_all_waiting(planner, kinematics=None):
+# Turn time given to the search, shorter than the turn of the test table to
+# keep the tests fast: starts and the rod are checked only within it [s].
+TEST_TURN_TIME = 12.0
+
+
+def find_all_waiting(planner, kinematics=None, turn_time=TEST_TURN_TIME):
     return find_waiting_run_schedules(
-        planner, kinematics or FakeKinematics(), HOME, HoopTurn(), now=0.0
+        planner,
+        kinematics or FakeKinematics(),
+        HOME,
+        now=0.0,
+        earliest_start=0.0,
+        turn_time=turn_time,
     )
 
 
-def find_waiting(planner, kinematics=None):
+def find_waiting(planner, kinematics=None, turn_time=TEST_TURN_TIME):
     """Run chosen when the search ends at SEARCH_END, None without one."""
     return choose_waiting_start(
-        find_all_waiting(planner, kinematics), SEARCH_END
+        find_all_waiting(planner, kinematics, turn_time), SEARCH_END, turn_time
     )
 
 
@@ -320,7 +338,9 @@ def test_waiting_start_is_found_when_the_sync_point_is_out_of_reach_now():
 
     planner = rod_d_planner(math.pi, angular_velocity=angular_velocity)
 
-    waiting_start = find_waiting(planner, FakeKinematics(is_reachable))
+    waiting_start = find_waiting(
+        planner, FakeKinematics(is_reachable), get_turn_time(angular_velocity)
+    )
 
     quarter_turn_time = math.pi / 2 / angular_velocity
     assert waiting_start.schedule.start_time > quarter_turn_time
@@ -337,8 +357,11 @@ def test_waiting_start_where_the_rod_would_hit_the_hoop_is_not_used():
             angular_velocity=FAST_ANGULAR_VELOCITY,
         )
 
-    assert find_all_waiting(planner(is_facing_inward=False))
-    assert find_all_waiting(planner(is_facing_inward=True)) == ()
+    turn_time = get_turn_time(FAST_ANGULAR_VELOCITY)
+    assert find_all_waiting(planner(is_facing_inward=False), None, turn_time)
+    assert (
+        find_all_waiting(planner(is_facing_inward=True), None, turn_time) == ()
+    )
 
 
 def test_waiting_start_with_low_points_never_reachable_is_none():
@@ -352,11 +375,84 @@ def test_waiting_starts_are_found_from_now_on_earliest_first():
 
     start_times = [w.schedule.start_time for w in waiting_starts]
     assert start_times[0] < SEARCH_END + WAIT_MARGIN + 1.0
-    assert np.all(np.diff(start_times) > 0)
+    assert np.all(np.diff(start_times) >= 0)
 
 
 def test_no_waiting_start_is_chosen_when_every_start_is_too_near():
     waiting_starts = find_all_waiting(rod_d_planner())
     last_start = waiting_starts[-1].schedule.start_time
 
-    assert choose_waiting_start(waiting_starts, last_start) is None
+    assert choose_waiting_start(waiting_starts, last_start, math.inf) is None
+
+
+def test_passed_waiting_start_is_moved_by_whole_turns():
+    waiting_starts = find_all_waiting(rod_d_planner())
+    last_start = waiting_starts[-1].schedule.start_time
+
+    chosen = choose_waiting_start(waiting_starts, last_start, TEST_TURN_TIME)
+
+    assert chosen is not None
+    original = next(
+        w for w in waiting_starts if w.joint_angles is chosen.joint_angles
+    )
+    time_shift = chosen.schedule.start_time - original.schedule.start_time
+    assert time_shift / TEST_TURN_TIME == pytest.approx(
+        round(time_shift / TEST_TURN_TIME)
+    )
+    assert time_shift > 0.0
+    assert chosen.schedule.start_time >= last_start + WAIT_MARGIN
+    for shifted, step in zip(
+        chosen.schedule.steps, original.schedule.steps, strict=True
+    ):
+        assert shifted.sent_time == pytest.approx(step.sent_time + time_shift)
+        assert shifted.arrival_time == pytest.approx(
+            step.arrival_time + time_shift
+        )
+
+
+def test_waiting_run_ends_at_the_bottom():
+    planner = rod_d_planner()
+
+    waiting_start = find_waiting(planner)
+
+    phases = [step.phase for step in waiting_start.schedule.steps]
+    assert RunPhase.UP not in phases
+    assert phases[-1] is RunPhase.BOTTOM
+
+
+def test_waiting_turn_is_found_among_the_handle_angles():
+    # The sync point, farthest from the table axis, is reachable only with
+    # the handle pointing up, more than a step from where it starts.
+    def is_reachable(pose):
+        is_sync_point = math.dist(pose[:2, 3], ROTATION_CENTER) > 0.17
+        return not is_sync_point or pose[2, 0] > 0.8
+
+    waiting_start = find_waiting(rod_d_planner(), FakeKinematics(is_reachable))
+
+    assert (
+        abs(waiting_start.hoop_turn.handle_angle) >= WAITING_HANDLE_ANGLE_STEP
+    )
+    assert waiting_start.hoop_pose[2, 0] > 0.8
+
+
+def test_turn_time_is_a_full_turn_at_the_table_speed():
+    assert get_turn_time(-0.25) == pytest.approx(2 * math.pi / 0.25)
+
+
+def test_turn_time_of_a_standing_table_is_infinite():
+    assert get_turn_time(0.0) == math.inf
+
+
+def test_waiting_search_tries_starts_for_one_turn():
+    waiting_starts = find_waiting_run_schedules(
+        rod_d_planner(),
+        FakeKinematics(),
+        HOME,
+        now=0.0,
+        earliest_start=5.0,
+        turn_time=3.0,
+    )
+
+    start_times = [w.schedule.start_time for w in waiting_starts]
+    assert min(start_times) >= 5.0
+    assert max(start_times) <= 8.0

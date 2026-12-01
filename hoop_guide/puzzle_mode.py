@@ -24,13 +24,13 @@ from hoop_guide.run_check import get_hoop_offset
 from hoop_guide.run_check import get_plate_error
 from hoop_guide.run_schedule import BOTTOM_WAIT
 from hoop_guide.run_schedule import SEARCH_WINDOW
-from hoop_guide.run_schedule import WAITING_SEARCH_WINDOW
 from hoop_guide.run_schedule import RunPhase
 from hoop_guide.run_schedule import RunSchedule
 from hoop_guide.run_schedule import WaitingStart
 from hoop_guide.run_schedule import choose_waiting_start
 from hoop_guide.run_schedule import find_run_schedule
 from hoop_guide.run_schedule import find_waiting_run_schedules
+from hoop_guide.run_schedule import get_turn_time
 from hoop_guide.types import Homography
 from hoop_guide.types import JointConfig
 from hoop_guide.types import Pose
@@ -51,6 +51,11 @@ FRAME_POLL_PERIOD = 0.02
 
 MOTION_POLL_PERIOD = 0.02
 """Time between two questions whether the robot still moves [s]."""
+
+# The table turned once in 28 s in the lab on 2026-12-01, at 0.22 rad/s.
+BACK_OUT_HOLD_TIMEOUT = 30.0
+"""Longest time the hoop follows a path point on the way up while the next
+one is out of reach, about one turn of the table [s]."""
 
 KEY_POLL_PERIOD = 0.02
 """Time between two looks for a key press while the robot stands [s]."""
@@ -414,26 +419,39 @@ class PuzzleMode:
     def _find_waiting_start(self, planner: RodPlanner) -> WaitingStart | None:
         """Searches for a start of rod D, None when there is none in time.
 
-        The start is chosen when the search has ended, of the starts the
-        hoop can still reach, see choose_waiting_start.
+        Starts are tried for one turn of the table from SEARCH_TIME_MARGIN
+        times the time of the previous search after now. The start is chosen
+        when the search has ended, see choose_waiting_start.
         """
         search_start = self._clock.now()
+        turn_time = get_turn_time(
+            self._table_motion.angular_velocity
+            if self._table_motion is not None
+            else 0.0
+        )
         waiting_starts = find_waiting_run_schedules(
             planner,
             self._motion,
             self._motion.get_joint_angles(),
-            self._hoop_turn,
             now=search_start,
+            earliest_start=search_start
+            + max(
+                MIN_START_DELAY,
+                SEARCH_TIME_MARGIN * self._expected_search_time,
+            ),
+            turn_time=turn_time,
         )
         search_time = self._clock.now() - search_start
+        self._expected_search_time = search_time
         if not waiting_starts:
             self._warn(
-                "No run down the rod goes through within"
-                f" {WAITING_SEARCH_WINDOW:.0f} s. Press Enter to search again,"
-                " c to stop."
+                "No run down the rod goes through in one turn of the table."
+                " Press Enter to search again, c to stop."
             )
             return None
-        waiting_start = choose_waiting_start(waiting_starts, self._clock.now())
+        waiting_start = choose_waiting_start(
+            waiting_starts, self._clock.now(), turn_time
+        )
         if waiting_start is None:
             self._warn(
                 f"The search took {search_time:.1f} s, the hoop would not"
@@ -510,13 +528,32 @@ class PuzzleMode:
     def _go_back_out(self, planner: RodPlanner, reached_index: int) -> bool:
         """Goes up the rod to the synchronization point, False when it fails.
 
-        Starts one point above reached_index, the hoop is already there. The c
-        key is ignored, the hoop must leave the rod.
+        Starts one point above reached_index, the hoop is already there. When
+        the next point up is out of reach, the hoop follows the point it is
+        at and tries again, for at most BACK_OUT_HOLD_TIMEOUT. The way up of
+        rod D is not simulated, so it may not go at once. The c key is
+        ignored, the hoop must leave the rod.
         """
         self._info("Going back out of the rod.")
+        index = reached_index
+        hold_start: float | None = None
         try:
-            for index in range(reached_index - 1, _SYNC_INDEX - 1, -1):
-                self._step(planner, index, phase=RunPhase.UP)
+            while index > _SYNC_INDEX:
+                try:
+                    self._step(planner, index - 1, phase=RunPhase.UP)
+                except (NoJointConfigError, ValueError) as error:
+                    if hold_start is None:
+                        hold_start = self._clock.now()
+                        self._info(
+                            f"Path point {index - 1} is out of reach, the"
+                            f" hoop follows point {index} meanwhile: {error}"
+                        )
+                    if self._clock.now() - hold_start > BACK_OUT_HOLD_TIMEOUT:
+                        raise
+                    self._step(planner, index, phase=RunPhase.UP)
+                    continue
+                index -= 1
+                hold_start = None
         except (NoJointConfigError, ValueError) as error:
             self._warn(
                 f"Going back out failed, the hoop may still be on the rod: "

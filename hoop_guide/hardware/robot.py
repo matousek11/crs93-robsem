@@ -1,5 +1,7 @@
 """Thin wrapper over the ctu_crs robots."""
 
+import math
+
 import numpy as np
 from ctu_crs import CRS93
 from ctu_crs import CRS97
@@ -145,18 +147,44 @@ class Robot:
         is the flange. The base, which stands on the table, is not included.
         """
         pose = np.eye(4)
-        points = []
-        for d, a, alpha, offset, joint_angle in zip(
-            self._crs.dh_d,
-            self._crs.dh_a,
-            self._crs.dh_alpha,
-            self._crs.dh_offset,
-            joint_config,
-            strict=True,
+        points = np.empty((len(joint_config), 3))
+        for link_index, (d, a, alpha, offset, joint_angle) in enumerate(
+            zip(
+                self._crs.dh_d,
+                self._crs.dh_a,
+                self._crs.dh_alpha,
+                self._crs.dh_offset,
+                joint_config,
+                strict=True,
+            )
         ):
-            pose = pose @ self._crs.dh_to_se3(d, joint_angle + offset, a, alpha)
-            points.append(pose[:3, 3].copy())
-        return Points3D(np.array(points))
+            # dh_to_se3 of ctu_crs multiplied out, it builds four matrices
+            # and takes most of the start search.
+            cosine, sine = (
+                math.cos(joint_angle + offset),
+                math.sin(joint_angle + offset),
+            )
+            alpha_cosine, alpha_sine = math.cos(alpha), math.sin(alpha)
+            pose = pose @ np.array(
+                [
+                    [
+                        cosine,
+                        -sine * alpha_cosine,
+                        sine * alpha_sine,
+                        a * cosine,
+                    ],
+                    [
+                        sine,
+                        cosine * alpha_cosine,
+                        -cosine * alpha_sine,
+                        a * sine,
+                    ],
+                    [0.0, alpha_sine, alpha_cosine, d],
+                    [0.0, 0.0, 0.0, 1.0],
+                ]
+            )
+            points[link_index] = pose[:3, 3]
+        return Points3D(points)
 
     def get_fk_pos(self) -> Pose:
         """Returns the flange pose computed from the measured joint angles.

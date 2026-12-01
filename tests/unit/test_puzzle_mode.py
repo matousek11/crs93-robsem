@@ -13,6 +13,7 @@ from hoop_guide.planning import RodPlanner
 from hoop_guide.plate import MARKER_CENTERS
 from hoop_guide.plate import MARKER_SIZE
 from hoop_guide.plate import PlatePose
+from hoop_guide.puzzle_mode import BACK_OUT_HOLD_TIMEOUT
 from hoop_guide.puzzle_mode import INITIAL_SEARCH_TIME
 from hoop_guide.puzzle_mode import MEASUREMENT_TIMEOUT
 from hoop_guide.puzzle_mode import MOTION_POLL_PERIOD
@@ -193,6 +194,12 @@ class FakeMotion:
 
     def get_hoop_pose(self):
         return self.moves[-1][1].copy()
+
+    def get_joint_configs(self, hoop_pose):
+        try:
+            return [self.choose_joint_config(hoop_pose, None)]
+        except NoJointConfigError:
+            return []
 
     def choose_joint_config(self, hoop_pose, joint_angles):
         self._clock.time += self._choice_time
@@ -825,15 +832,15 @@ def test_rod_d_enter_searches_again_after_no_start():
     assert run.robot.home_count == 1
 
 
-def test_rod_d_search_too_long_to_reach_the_start_does_not_move():
-    # Every choice of joints takes 0.1 s, the search outlasts its estimate.
-    run = run_rod_d(
-        timed_keys=[(ENTER_TIME, Key.ENTER), (ENTER_TIME + 1000.0, Key.STOP)],
-        choice_time=0.1,
-    )
+def test_rod_d_start_passed_during_a_long_search_is_a_turn_later():
+    # Every choice of joints takes 0.01 s, the search outlasts its estimate
+    # and the starts it found have passed when it ends.
+    run = run_rod_d(timed_keys=[(ENTER_TIME, Key.ENTER)], choice_time=0.01)
 
-    assert "would not reach any start" in run.reporter.warnings[0]
-    assert run.motion.moves == []
+    (waiting_time, _), (start_time, _) = run.motion.moves[:2]
+    assert start_time - waiting_time >= WAIT_MARGIN
+    assert min(run.motion.heights()) == pytest.approx(BOTTOM_HEIGHT)
+    assert run.reporter.warnings == []
 
 
 def test_rod_d_waiting_pose_out_of_reach_only_in_reality_does_not_move():
@@ -862,3 +869,49 @@ def test_rod_d_arrival_after_the_start_returns_home_without_going_down():
     assert "after the start, returning home" in run.reporter.warnings[0]
     assert len(run.motion.moves) == 1
     assert run.robot.home_count == 1
+
+
+def up_out_of_reach(fail_count):
+    """Rule whose first fail_count moves up from the bottom fail."""
+    state = {"has_reached_bottom": False, "fail_count": 0}
+
+    def is_reachable(pose, time):
+        if pose[2, 3] == pytest.approx(BOTTOM_HEIGHT):
+            state["has_reached_bottom"] = True
+            return True
+        if state["has_reached_bottom"] and state["fail_count"] < fail_count:
+            state["fail_count"] += 1
+            return False
+        return True
+
+    return is_reachable
+
+
+def test_way_up_out_of_reach_for_a_while_follows_the_point_then_goes_on():
+    run = run_puzzle(
+        timed_keys=[(ENTER_TIME, Key.ENTER)],
+        is_reachable=up_out_of_reach(fail_count=3),
+        is_reachable_in_search=lambda pose, time: True,
+    )
+
+    assert any("the hoop follows point" in info for info in run.reporter.infos)
+    assert run.motion.heights()[-1] == pytest.approx(SYNC_HEIGHT)
+    assert run.reporter.warnings == []
+    assert run.robot.home_count == 1
+
+
+def test_way_up_out_of_reach_too_long_warns_and_does_not_go_home():
+    run = run_puzzle(
+        timed_keys=[(ENTER_TIME, Key.ENTER)],
+        is_reachable=up_out_of_reach(fail_count=10**6),
+        is_reachable_in_search=lambda pose, time: True,
+    )
+
+    assert "Going back out failed" in run.reporter.warnings[0]
+    at_bottom = [
+        time
+        for time, pose in run.motion.moves
+        if pose[2, 3] == pytest.approx(BOTTOM_HEIGHT)
+    ]
+    assert at_bottom[-1] - at_bottom[0] >= BACK_OUT_HOLD_TIMEOUT
+    assert run.robot.home_count == 0

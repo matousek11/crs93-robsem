@@ -26,9 +26,11 @@ from hoop_guide.planning import NoJointConfigError
 from hoop_guide.planning import RodPlanner
 from hoop_guide.planning import check_wrist_bend
 from hoop_guide.planning import choose_hoop_turn
+from hoop_guide.planning import get_joint_margin
 from hoop_guide.planning import get_wrist_margin
 from hoop_guide.planning import plan_step
 from hoop_guide.types import JointConfig
+from hoop_guide.types import Points3D
 from hoop_guide.types import Pose
 
 BOTTOM_WAIT = 1.0
@@ -40,22 +42,23 @@ SEARCH_WINDOW = 30.0
 SEARCH_STEP = 0.5
 """Time between two tried starts [s]."""
 
-WAITING_SEARCH_WINDOW = 60.0
-"""How far after now a start is searched for when the hoop waits standing,
-see find_waiting_run_schedules. Longer than SEARCH_WINDOW, the waiting pose
-may be reachable only in a short part of a turn of the table [s]."""
+MAX_WAITING_SEARCH_WINDOW = 60.0
+"""Longest time starts are searched in when the hoop waits standing, see
+find_waiting_run_schedules [s]."""
 
 WAITING_SEARCH_STEP = 1.0
-"""Time between two tried starts when the hoop waits standing. Twice
-SEARCH_STEP, so the twice longer window tries as many starts [s]."""
+"""Time between two tried starts when the hoop waits standing [s]."""
+
+WAITING_HANDLE_ANGLE_STEP = math.radians(60.0)
+"""Spacing of the handle angles the hoop may wait with, see
+find_waiting_run_schedules [rad]."""
 
 WAIT_MARGIN = 2.0
 """Shortest planned time the hoop stands in the waiting pose before the
 start, for a move to it that takes longer than expected [s]."""
 
 ROD_CHECK_STEP = 0.1
-"""Longest time between two checks that the rod passes the waiting hoop
-[s]."""
+"""Time between two checks that the rod passes the waiting hoop [s]."""
 
 TIME_MARGIN = 0.2
 """Every path point must be reachable this long before and after the time
@@ -207,106 +210,160 @@ def find_run_schedule(  # noqa: PLR0913
     return _choose_schedule(schedules)
 
 
-def find_waiting_run_schedules(
+def find_waiting_run_schedules(  # noqa: PLR0913
     planner: RodPlanner,
     kinematics: Kinematics,
     joint_angles: JointConfig,
-    hoop_turn: HoopTurn,
     *,
     now: float,
+    earliest_start: float,
+    turn_time: float,
 ) -> tuple[WaitingStart, ...]:
-    """Returns the runs that go through with the hoop waiting standing.
+    """Returns the runs that go down with the hoop waiting standing.
 
     For rod D, whose synchronization point cannot be followed for long. The
     hoop moves to where the synchronization point is at the start and
     stands there, the rod turns toward it. Starts are tried every
-    WAITING_SEARCH_STEP up to now + WAITING_SEARCH_WINDOW. A start goes when
-    the hoop sent there now can stand there WAIT_MARGIN before it, the rod
-    passes the standing hoop from its earliest arrival on (is_clear_of_rod)
-    and the run from the start goes through as in find_run_schedule. Which
-    one to take is decided after the search, see choose_waiting_start.
+    WAITING_SEARCH_STEP from earliest_start for one turn of the table, at
+    most MAX_WAITING_SEARCH_WINDOW, each with every waiting turn, see
+    _get_waiting_turns. A run goes when the hoop sent there now can stand
+    there WAIT_MARGIN before the start, the rod passes the standing hoop in
+    every heading of the table (is_clear_of_rod), so the hoop may stand
+    there longer, and the run goes down and follows the bottom as in
+    find_run_schedule. The way back up is not required, the puzzle is solved
+    at the bottom and the hoop goes up as far as it can, see PuzzleMode.
+    Which run to take is decided after the search, see choose_waiting_start.
 
     Args:
         planner: Path of the hoop.
         kinematics: Joint configurations and speeds of the robot.
         joint_angles: Joint angles now, before the move to the waiting pose
             [rad].
-        hoop_turn: How the hoop is turned now, see HoopTurn.
         now: time.monotonic now [s].
+        earliest_start: time.monotonic of the earliest start to try, when
+            the search is expected to have ended [s].
+        turn_time: Time of one turn of the table, see get_turn_time [s].
 
     Returns:
-        The runs that go through, the earliest first.
+        The runs that go through, the earliest start first.
     """
+    search_window = min(turn_time, MAX_WAITING_SEARCH_WINDOW)
+    rod_points = _get_rod_points_during(planner, now, search_window)
     waiting_starts: list[WaitingStart] = []
     for search_index in range(
-        1, round(WAITING_SEARCH_WINDOW / WAITING_SEARCH_STEP) + 1
+        math.floor(search_window / WAITING_SEARCH_STEP) + 1
     ):
-        start_time = now + search_index * WAITING_SEARCH_STEP
-        try:
-            waiting_turn, waiting_angles = choose_hoop_turn(
-                planner,
-                kinematics,
-                _SYNC_INDEX,
-                start_time,
-                joint_angles,
-                previous_turn=hoop_turn,
-                can_flip=True,
-            )
-        except (NoJointConfigError, ValueError):
-            continue
-        lead_time = control.get_lead_time(
-            control.get_move_time(
-                joint_angles, waiting_angles, kinematics.joint_speeds
-            )
-        )
-        if now + lead_time + WAIT_MARGIN > start_time:
-            continue
-        waiting_pose = planner.get_hoop_pose(
-            start_time, _SYNC_INDEX, waiting_turn
-        )
-        if not _is_rod_clear_while_waiting(
-            planner, waiting_pose, now + lead_time, start_time
+        start_time = earliest_start + search_index * WAITING_SEARCH_STEP
+        for waiting_turn, waiting_angles in _get_waiting_turns(
+            planner, kinematics, start_time
         ):
-            continue
-        schedule = _simulate_run(
-            planner, kinematics, waiting_angles, waiting_turn, start_time
-        )
-        if schedule is not None:
-            waiting_starts.append(
-                WaitingStart(
-                    hoop_pose=waiting_pose,
-                    hoop_turn=waiting_turn,
-                    joint_angles=waiting_angles,
-                    lead_time=lead_time,
-                    schedule=schedule,
+            lead_time = control.get_lead_time(
+                control.get_move_time(
+                    joint_angles, waiting_angles, kinematics.joint_speeds
                 )
             )
+            if now + lead_time + WAIT_MARGIN > start_time:
+                continue
+            waiting_pose = planner.get_hoop_pose(
+                start_time, _SYNC_INDEX, waiting_turn
+            )
+            if not is_clear_of_rod(waiting_pose, rod_points):
+                continue
+            schedule = _simulate_run(
+                planner,
+                kinematics,
+                waiting_angles,
+                waiting_turn,
+                start_time,
+                should_go_back_up=False,
+            )
+            if schedule is not None:
+                waiting_starts.append(
+                    WaitingStart(
+                        hoop_pose=waiting_pose,
+                        hoop_turn=waiting_turn,
+                        joint_angles=waiting_angles,
+                        lead_time=lead_time,
+                        schedule=schedule,
+                    )
+                )
     return tuple(waiting_starts)
 
 
+def get_turn_time(angular_velocity: float) -> float:
+    """Returns the time of one turn of the table, inf when it stands [s].
+
+    Args:
+        angular_velocity: Of the table [rad/s], see TableMotion.
+    """
+    if angular_velocity == 0.0:
+        return math.inf
+    return 2 * math.pi / abs(angular_velocity)
+
+
+def _get_waiting_turns(
+    planner: RodPlanner, kinematics: Kinematics, start_time: float
+) -> list[tuple[HoopTurn, JointConfig]]:
+    """Returns the ways the hoop can wait at the synchronization point.
+
+    Every handle angle WAITING_HANDLE_ANGLE_STEP apart without a tilt, with
+    every joint configuration that reaches it with the wrist away from its
+    singularity. The choice of the run depends on it: from a turn nearest
+    to the previous one the steps down the rod can reach only some poses.
+    """
+    waiting_turns: list[tuple[HoopTurn, JointConfig]] = []
+    for handle_index in range(round(2 * math.pi / WAITING_HANDLE_ANGLE_STEP)):
+        hoop_turn = HoopTurn(
+            handle_angle=math.remainder(
+                handle_index * WAITING_HANDLE_ANGLE_STEP, 2 * math.pi
+            )
+        )
+        hoop_pose = planner.get_hoop_pose(start_time, _SYNC_INDEX, hoop_turn)
+        waiting_turns.extend(
+            (hoop_turn, joint_config)
+            for joint_config in kinematics.get_joint_configs(hoop_pose)
+            if get_wrist_margin(joint_config) >= 0.0
+        )
+    return waiting_turns
+
+
 def choose_waiting_start(
-    waiting_starts: tuple[WaitingStart, ...], sent_time: float
+    waiting_starts: tuple[WaitingStart, ...],
+    sent_time: float,
+    turn_time: float,
 ) -> WaitingStart | None:
     """Returns the run to take when the move to it is sent at sent_time.
 
-    Of the runs whose hoop still stands WAIT_MARGIN in the waiting pose
-    before the start, the earliest within JOINT_MARGIN_TOLERANCE of the
-    largest joint margin, as in find_run_schedule.
+    A run whose hoop would not stand WAIT_MARGIN in the waiting pose before
+    the start is moved by whole turns of the table, the same run goes
+    through then, the rod was checked in every heading. Without a turn
+    within MAX_WAITING_SEARCH_WINDOW it is left out. Of the runs, the
+    earliest within JOINT_MARGIN_TOLERANCE of the largest joint margin, as
+    in find_run_schedule.
 
     Args:
         waiting_starts: Runs from find_waiting_run_schedules.
         sent_time: time.monotonic when the move to the waiting pose is sent
             [s].
+        turn_time: Time of one turn of the table, see get_turn_time [s].
 
     Returns:
-        The chosen run, None when every start is too near.
+        The chosen run, None when there is none in time.
     """
-    in_time = [
-        waiting_start
-        for waiting_start in waiting_starts
-        if sent_time + waiting_start.lead_time + WAIT_MARGIN
-        <= waiting_start.schedule.start_time
-    ]
+    in_time = []
+    for waiting_start in waiting_starts:
+        lateness = (
+            sent_time
+            + waiting_start.lead_time
+            + WAIT_MARGIN
+            - waiting_start.schedule.start_time
+        )
+        if lateness <= 0.0:
+            in_time.append(waiting_start)
+        elif turn_time <= MAX_WAITING_SEARCH_WINDOW:
+            turn_count = math.ceil(lateness / turn_time)
+            in_time.append(_shift(waiting_start, turn_count * turn_time))
+    in_time.sort(key=lambda waiting_start: waiting_start.schedule.start_time)
     chosen = _choose_schedule(
         [waiting_start.schedule for waiting_start in in_time]
     )
@@ -317,6 +374,26 @@ def choose_waiting_start(
             if waiting_start.schedule is chosen
         ),
         None,
+    )
+
+
+def _shift(waiting_start: WaitingStart, time_shift: float) -> WaitingStart:
+    """Returns the run time_shift later, a whole number of turns [s]."""
+    schedule = waiting_start.schedule
+    return dataclasses.replace(
+        waiting_start,
+        schedule=dataclasses.replace(
+            schedule,
+            start_time=schedule.start_time + time_shift,
+            steps=tuple(
+                dataclasses.replace(
+                    step,
+                    sent_time=step.sent_time + time_shift,
+                    arrival_time=step.arrival_time + time_shift,
+                )
+                for step in schedule.steps
+            ),
+        ),
     )
 
 
@@ -338,28 +415,36 @@ def _choose_schedule(schedules: list[RunSchedule]) -> RunSchedule | None:
     )
 
 
-def _is_rod_clear_while_waiting(
-    planner: RodPlanner, hoop_pose: Pose, first_time: float, start_time: float
-) -> bool:
-    """Returns True when the rod passes the hoop standing in the pose.
+def _get_rod_points_during(
+    planner: RodPlanner, now: float, duration: float
+) -> Points3D:
+    """Returns the rod points every ROD_CHECK_STEP from now for duration.
 
-    Checked every ROD_CHECK_STEP at most, from first_time to start_time.
+    Shape (N, 3) in the robot frame [m], see RodPlanner.get_rod_points.
     """
-    check_count = max(1, math.ceil((start_time - first_time) / ROD_CHECK_STEP))
-    return all(
-        is_clear_of_rod(hoop_pose, planner.get_rod_points(float(time)))
-        for time in np.linspace(first_time, start_time, check_count + 1)
+    check_times = np.append(
+        np.arange(now, now + duration, ROD_CHECK_STEP), now + duration
+    )
+    return Points3D(
+        np.concatenate(
+            [planner.get_rod_points(float(time)) for time in check_times]
+        )
     )
 
 
-def _simulate_run(
+def _simulate_run(  # noqa: PLR0913
     planner: RodPlanner,
     kinematics: Kinematics,
     joint_angles: JointConfig,
     hoop_turn: HoopTurn,
     start_time: float,
+    *,
+    should_go_back_up: bool = True,
 ) -> RunSchedule | None:
-    """Simulates the run from start_time, None when a step does not go."""
+    """Simulates the run from start_time, None when a step does not go.
+
+    Without should_go_back_up the run ends at the bottom.
+    """
     last_index = planner.point_count - 1
     time, angles, turn = start_time, joint_angles, hoop_turn
     steps: list[SimulatedStep] = []
@@ -381,8 +466,9 @@ def _simulate_run(
         wait_end = time + BOTTOM_WAIT
         while time < wait_end:
             simulate(RunPhase.BOTTOM, last_index)
-        for index in range(last_index - 1, _SYNC_INDEX - 1, -1):
-            simulate(RunPhase.UP, index)
+        if should_go_back_up:
+            for index in range(last_index - 1, _SYNC_INDEX - 1, -1):
+                simulate(RunPhase.UP, index)
     except (NoJointConfigError, ValueError):
         return None
     return RunSchedule(start_time, margin, tuple(steps))
@@ -401,7 +487,7 @@ def _simulate_step(  # noqa: PLR0913, PLR0917
 
     Returns:
         The step and the smallest joint margin around its arrival, see
-        _get_joint_margin [rad].
+        get_joint_margin [rad].
 
     Raises:
         NoJointConfigError: The point is not reachable around the arrival.
@@ -415,7 +501,7 @@ def _simulate_step(  # noqa: PLR0913, PLR0917
         joint_angles,
         hoop_turn=hoop_turn,
     )
-    joint_margin = _get_joint_margin(step.joint_angles, kinematics.joint_limits)
+    joint_margin = get_joint_margin(step.joint_angles, kinematics.joint_limits)
     for time_offset in (-TIME_MARGIN, TIME_MARGIN):
         nearby_pose = planner.get_hoop_pose(
             step.arrival_time + time_offset, index, step.hoop_turn
@@ -426,7 +512,7 @@ def _simulate_step(  # noqa: PLR0913, PLR0917
         check_wrist_bend(nearby_angles)
         joint_margin = min(
             joint_margin,
-            _get_joint_margin(nearby_angles, kinematics.joint_limits),
+            get_joint_margin(nearby_angles, kinematics.joint_limits),
         )
     simulated_step = SimulatedStep(
         phase=phase,
@@ -437,18 +523,3 @@ def _simulate_step(  # noqa: PLR0913, PLR0917
         joint_angles=step.joint_angles,
     )
     return simulated_step, joint_margin
-
-
-def _get_joint_margin(
-    joint_angles: JointConfig, joint_limits: tuple[JointConfig, JointConfig]
-) -> float:
-    """Returns how far the joints are from where they must not get [rad].
-
-    The smaller of the smallest distance of a joint from its limit and of
-    the distance of the wrist from its singularity, see get_wrist_margin.
-    """
-    lowest, highest = joint_limits
-    limit_margin = float(
-        np.min(np.minimum(joint_angles - lowest, highest - joint_angles))
-    )
-    return min(limit_margin, get_wrist_margin(joint_angles))
