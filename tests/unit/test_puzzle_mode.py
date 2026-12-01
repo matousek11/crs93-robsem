@@ -951,10 +951,11 @@ def test_rod_d_without_new_frames_goes_on_with_the_measured_motion():
 
 
 def test_rod_d_waiting_pose_of_the_refined_motion_out_of_reach_searches_again():
-    # The search ends at once at ENTER_TIME, the sync point is out of reach
-    # from then on, when the start is retimed.
+    # The first refined motion takes about 1 s of frames and the search ends
+    # at once, the sync point is out of reach from then on, when the start
+    # is retimed after the second refined motion.
     def is_reachable_in_search(pose, time):
-        return time <= ENTER_TIME + 0.1 or pose[2, 3] < ROD_D_SYNC_HEIGHT - 0.01
+        return time <= ENTER_TIME + 1.5 or pose[2, 3] < ROD_D_SYNC_HEIGHT - 0.01
 
     run = run_rod_d(
         timed_keys=[(ENTER_TIME, Key.ENTER), (ENTER_TIME + 5.0, Key.STOP)],
@@ -963,26 +964,3 @@ def test_rod_d_waiting_pose_of_the_refined_motion_out_of_reach_searches_again():
 
     assert "refined table motion is out of reach" in run.reporter.warnings[0]
     assert run.motion.moves == []
-
-
-def test_rod_d_follows_the_bottom_until_the_simulated_way_up_leaves():
-    # In the search the sync point goes only far from the robot, so the
-    # simulated way up waits at the bottom for that heading.
-    def is_reachable_in_search(pose, time):
-        is_sync_point = math.dist(pose[:2, 3], ROTATION_CENTER) > 0.17
-        return not is_sync_point or pose[0, 3] >= ROTATION_CENTER[0] + 0.1
-
-    run = run_rod_d(
-        timed_keys=[(ENTER_TIME, Key.ENTER)],
-        is_reachable_in_search=is_reachable_in_search,
-    )
-
-    at_bottom = [
-        time
-        for time, pose in run.motion.moves
-        if pose[2, 3] == pytest.approx(BOTTOM_HEIGHT)
-    ]
-    assert at_bottom[-1] - at_bottom[0] > 2 * BOTTOM_WAIT
-    assert run.motion.heights()[-1] == pytest.approx(ROD_D_SYNC_HEIGHT)
-    assert run.reporter.warnings == []
-    assert run.robot.home_count == 1

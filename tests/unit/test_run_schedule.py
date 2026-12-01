@@ -13,7 +13,6 @@ from hoop_guide.planning import NoJointConfigError
 from hoop_guide.planning import RodPlanner
 from hoop_guide.plate import PlatePose
 from hoop_guide.rods import Puzzle
-from hoop_guide.run_schedule import BOTTOM_WAIT
 from hoop_guide.run_schedule import GOOD_JOINT_MARGIN
 from hoop_guide.run_schedule import SEARCH_WINDOW
 from hoop_guide.run_schedule import WAIT_MARGIN
@@ -24,7 +23,6 @@ from hoop_guide.run_schedule import choose_waiting_start
 from hoop_guide.run_schedule import find_run_schedule
 from hoop_guide.run_schedule import find_waiting_run_schedules
 from hoop_guide.run_schedule import get_turn_time
-from hoop_guide.run_schedule import plan_way_up
 from hoop_guide.run_schedule import retime_waiting_start
 from hoop_guide.types import JointConfig
 from hoop_guide.types import JointSpeeds
@@ -227,7 +225,7 @@ def test_start_keeps_the_wrist_farthest_from_its_singularity():
     assert start_time > 5.0
 
 
-def test_schedule_goes_down_waits_at_the_bottom_and_goes_up_in_time():
+def test_schedule_goes_down_and_waits_at_the_bottom_in_time():
     planner = planner_with_plate_at(0.0)
 
     schedule = find_schedule(planner, FakeKinematics())
@@ -235,10 +233,9 @@ def test_schedule_goes_down_waits_at_the_bottom_and_goes_up_in_time():
     phases = [step.phase for step in schedule.steps]
     last_index = planner.point_count - 1
     down = [s.index for s in schedule.steps if s.phase is RunPhase.DOWN]
-    up = [s.index for s in schedule.steps if s.phase is RunPhase.UP]
     assert down == list(range(1, last_index + 1))
-    assert up == list(range(last_index - 1, -1, -1))
     assert phases.index(RunPhase.BOTTOM) == len(down)
+    assert RunPhase.UP not in phases
     assert schedule.steps[0].sent_time == pytest.approx(schedule.start_time)
     for earlier, later in zip(schedule.steps, schedule.steps[1:], strict=False):
         assert earlier.sent_time < earlier.arrival_time <= later.sent_time
@@ -432,68 +429,6 @@ def test_waiting_run_ends_at_the_bottom():
     phases = [step.phase for step in waiting_start.schedule.steps]
     assert RunPhase.UP not in phases
     assert phases[-1] is RunPhase.BOTTOM
-    assert waiting_start.schedule.departure_time is None
-
-
-def test_planned_way_up_goes_back_to_the_sync_point():
-    planner = rod_d_planner()
-    waiting_start = find_waiting(planner)
-
-    with_way_up = plan_way_up(planner, FakeKinematics(), waiting_start)
-
-    steps = with_way_up.schedule.steps
-    first_up = [step.phase for step in steps].index(RunPhase.UP)
-    assert steps[-1].index == 0
-    assert with_way_up.schedule.departure_time == pytest.approx(
-        steps[first_up].sent_time
-    )
-    assert steps[: len(waiting_start.schedule.steps)] == (
-        waiting_start.schedule.steps
-    )
-
-
-def sync_point_reachable_far_from_the_robot(pose):
-    """Only the sync point, farthest from the table axis, has a rule."""
-    is_sync_point = math.dist(pose[:2, 3], ROTATION_CENTER) > 0.17
-    return not is_sync_point or pose[0, 3] >= ROTATION_CENTER[0] + 0.1
-
-
-def test_way_up_waits_at_the_bottom_until_it_goes():
-    planner = rod_d_planner()
-    kinematics = FakeKinematics(sync_point_reachable_far_from_the_robot)
-    waiting_start = find_waiting(planner, kinematics)
-
-    schedule = plan_way_up(planner, kinematics, waiting_start).schedule
-
-    bottom_steps = [s for s in schedule.steps if s.phase is RunPhase.BOTTOM]
-    assert schedule.departure_time is not None
-    assert schedule.departure_time > bottom_steps[0].sent_time + 2 * BOTTOM_WAIT
-    assert schedule.steps[-1].index == 0
-
-
-def test_run_without_a_way_up_stays_unchanged():
-    # The sync point is never reachable again after the waiting pose.
-    planner = rod_d_planner()
-    waiting_start = find_waiting(planner)
-
-    def is_reachable(pose):
-        return math.dist(pose[:2, 3], ROTATION_CENTER) <= 0.17
-
-    result = plan_way_up(planner, FakeKinematics(is_reachable), waiting_start)
-
-    assert result is waiting_start
-
-
-def test_run_whose_bottom_gets_out_of_reach_stays_unchanged():
-    planner = rod_d_planner()
-    waiting_start = find_waiting(planner)
-
-    def is_reachable(pose):
-        return pose[2, 3] > LOW
-
-    result = plan_way_up(planner, FakeKinematics(is_reachable), waiting_start)
-
-    assert result is waiting_start
 
 
 def test_waiting_turn_is_found_among_the_handle_angles():

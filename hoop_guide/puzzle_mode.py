@@ -33,7 +33,6 @@ from hoop_guide.run_schedule import choose_waiting_start
 from hoop_guide.run_schedule import find_run_schedule
 from hoop_guide.run_schedule import find_waiting_run_schedules
 from hoop_guide.run_schedule import get_turn_time
-from hoop_guide.run_schedule import plan_way_up
 from hoop_guide.run_schedule import retime_waiting_start
 from hoop_guide.types import Homography
 from hoop_guide.types import JointConfig
@@ -252,7 +251,6 @@ class PuzzleMode:
         self._table_motion: TableMotion | None = None
         self._plate_samples: tuple[tuple[float, PlatePose], ...] = ()
         self._planned_sent_times: dict[tuple[RunPhase, int], float] = {}
-        self._departure_time: float | None = None
 
     def run(self, puzzle: Puzzle) -> None:
         """Goes through the rod of the puzzle, until done or stopped.
@@ -274,7 +272,6 @@ class PuzzleMode:
                 return
             self._table_motion = table_motion
             self._planned_sent_times = {}
-            self._departure_time = None
             planner = RodPlanner(puzzle, table_motion, plate_height)
             if puzzle is Puzzle.D:
                 started_planner = self._wait_at_the_start(planner)
@@ -452,15 +449,20 @@ class PuzzleMode:
     ) -> tuple[WaitingStart, RodPlanner] | None:
         """Searches for a start of rod D, None when there is none in time.
 
-        Starts are tried for one turn of the table from SEARCH_TIME_MARGIN
-        times the time of the previous search after now. The start is chosen
-        when the search has ended, see choose_waiting_start. Then the table
-        motion is refined from new frames and the start moved to the plate
-        heading it was planned for, see retime_waiting_start.
+        The table motion is refined from new frames first, so the search
+        simulates the table as it turns: on 2026-12-01 the motion measured
+        from PLATE_SAMPLE_COUNT frames was up to 4 % off and the real runs
+        went other ways than the simulated ones. Starts are tried for one
+        turn of the table from SEARCH_TIME_MARGIN times the time of the
+        previous search after now. The start is chosen when the search has
+        ended, see choose_waiting_start. Then the motion is refined again and
+        the start moved to the plate heading it was planned for, see
+        retime_waiting_start.
 
         Returns:
             The run and the path with the refined table motion.
         """
+        planner = self._refine_table_motion(planner, "now")
         search_start = self._clock.now()
         turn_time = get_turn_time(
             self._table_motion.angular_velocity
@@ -497,21 +499,10 @@ class PuzzleMode:
                 " again, c to stop."
             )
             return None
-        waiting_start = plan_way_up(planner, self._motion, waiting_start)
-        departure_time = waiting_start.schedule.departure_time
-        if departure_time is None:
-            self._info(
-                "No way back up was found, the hoop will go up as far as it"
-                " can."
-            )
-        else:
-            self._info(
-                "The hoop will leave the bottom"
-                f" {departure_time - waiting_start.schedule.start_time:.1f} s"
-                " after the start."
-            )
         refined_planner = self._refine_table_motion(
-            planner, waiting_start.schedule.start_time
+            planner,
+            "at the planned start",
+            waiting_start.schedule.start_time,
         )
         try:
             waiting_start = retime_waiting_start(
@@ -537,18 +528,21 @@ class PuzzleMode:
         return waiting_start, refined_planner
 
     def _refine_table_motion(
-        self, planner: RodPlanner, start_time: float
+        self,
+        planner: RodPlanner,
+        check_name: str,
+        check_time: float | None = None,
     ) -> RodPlanner:
         """Returns the path with the table motion refined from new frames.
 
         Collects REFINE_SAMPLE_COUNT new plate poses within REFINE_TIMEOUT
-        and fits the motion to them and the measured ones, see
+        and fits the motion to them and all collected before, see
         refine_table_motion. Without them the path is returned unchanged.
 
         Args:
-            planner: Path with the measured table motion.
-            start_time: time.monotonic of the planned start, for the log
-                [s].
+            planner: Path with the table motion so far.
+            check_name: When the plate is compared for the log, e.g. "now".
+            check_time: time.monotonic of that moment, now when None [s].
         """
         table_motion = self._table_motion
         if self._frames is None or self._homography is None:
@@ -557,21 +551,25 @@ class PuzzleMode:
             return planner
         new_samples: list[tuple[float, PlatePose]] = []
         deadline = self._clock.now() + REFINE_TIMEOUT
-        last_timestamp: float | None = None
+        # Only frames newer than every plate pose collected before.
+        last_exposure_time = (
+            self._plate_samples[-1][0] if self._plate_samples else -math.inf
+        )
         while (
             len(new_samples) < REFINE_SAMPLE_COUNT
             and self._clock.now() <= deadline
         ):
             frame = self._frames.latest
-            if frame is not None and frame.timestamp != last_timestamp:
-                last_timestamp = frame.timestamp
+            if (
+                frame is not None
+                and frame.timestamp - CAMERA_LATENCY > last_exposure_time
+            ):
+                last_exposure_time = frame.timestamp - CAMERA_LATENCY
                 plate_pose = estimate_plate_pose(
                     frame.markers, self._homography
                 )
                 if plate_pose is not None:
-                    new_samples.append(
-                        (frame.timestamp - CAMERA_LATENCY, plate_pose)
-                    )
+                    new_samples.append((last_exposure_time, plate_pose))
             self._clock.sleep(FRAME_POLL_PERIOD)
         if len(new_samples) < REFINE_SAMPLE_COUNT:
             self._info(
@@ -579,20 +577,21 @@ class PuzzleMode:
                 " table motion is not refined."
             )
             return planner
-        refined_motion = refine_table_motion(
-            table_motion, (*self._plate_samples, *new_samples)
-        )
+        self._plate_samples = (*self._plate_samples, *new_samples)
+        refined_motion = refine_table_motion(table_motion, self._plate_samples)
+        if check_time is None:
+            check_time = self._clock.now()
         heading_change = math.remainder(
-            refined_motion.predict(start_time).heading
-            - table_motion.predict(start_time).heading,
+            refined_motion.predict(check_time).heading
+            - table_motion.predict(check_time).heading,
             2 * math.pi,
         )
         self._info(
             "Table motion refined:"
             f" {abs(refined_motion.angular_velocity):.4f} rad/s instead of"
-            f" {abs(table_motion.angular_velocity):.4f}, the plate at the"
-            f" planned start is {math.degrees(heading_change):+.1f} deg off"
-            " the first prediction."
+            f" {abs(table_motion.angular_velocity):.4f}, the plate"
+            f" {check_name} is {math.degrees(heading_change):+.1f} deg off"
+            " the previous prediction."
         )
         self._table_motion = refined_motion
         return planner.with_table_motion(refined_motion)
@@ -605,7 +604,6 @@ class PuzzleMode:
         The real steps on the rod are compared with them, see _log_check.
         """
         self._log_schedule(schedule, search_time)
-        self._departure_time = schedule.departure_time
         self._planned_sent_times = {}
         for step in schedule.steps:
             self._planned_sent_times.setdefault(
@@ -636,11 +634,7 @@ class PuzzleMode:
         )
 
     def _go_down(self, planner: RodPlanner, last_index: int) -> int:
-        """Goes down the rod, returns the last path point reached.
-
-        At the bottom the hoop follows the last point for BOTTOM_WAIT, or
-        until the simulated way up leaves when that is later.
-        """
+        """Goes down the rod, returns the last path point reached."""
         self._info("Going down the rod, press c to go back out.")
         reached_index = _SYNC_INDEX
         try:
@@ -650,12 +644,7 @@ class PuzzleMode:
                     return reached_index
                 self._step(planner, index, phase=RunPhase.DOWN)
                 reached_index = index
-            wait_end = max(
-                self._clock.now() + BOTTOM_WAIT,
-                self._departure_time
-                if self._departure_time is not None
-                else -math.inf,
-            )
+            wait_end = self._clock.now() + BOTTOM_WAIT
             while self._clock.now() < wait_end:
                 if self._keyboard.poll_key() is Key.STOP:
                     self._info("Stopped, going back out.")
@@ -670,9 +659,9 @@ class PuzzleMode:
 
         Starts one point above reached_index, the hoop is already there. When
         the next point up is out of reach, the hoop follows the point it is
-        at and tries again, for at most BACK_OUT_HOLD_TIMEOUT. The way up of
-        rod D is not simulated, so it may not go at once. The c key is
-        ignored, the hoop must leave the rod.
+        at and tries again, for at most BACK_OUT_HOLD_TIMEOUT. The way up is
+        not simulated, so it may not go at once. The c key is ignored, the
+        hoop must leave the rod.
         """
         self._info("Going back out of the rod.")
         index = reached_index

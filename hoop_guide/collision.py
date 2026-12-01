@@ -22,8 +22,9 @@ robot base frame origin: the plate top [m]."""
 ARM_RADIUS = 0.04
 """Distance of the surface of the arm from the axis through its joints [m]."""
 
-# TODO: measure in the lab.
-FLANGE_RADIUS = 0.03
+# TODO: measure in the lab. Was 3 cm until 2026-12-01, when the flange
+# touched the plate 3.0 cm above it.
+FLANGE_RADIUS = 0.04
 """Distance of the edge of the flange with the gripper from its center [m]."""
 
 HOOP_OUTER_RADIUS = HOOP_INNER_RADIUS + HOOP_RING_WIDTH

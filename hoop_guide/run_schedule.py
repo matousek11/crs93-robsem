@@ -27,6 +27,7 @@ from hoop_guide.planning import RodPlanner
 from hoop_guide.planning import check_wrist_bend
 from hoop_guide.planning import choose_hoop_turn
 from hoop_guide.planning import get_joint_margin
+from hoop_guide.planning import get_step_margin
 from hoop_guide.planning import get_wrist_margin
 from hoop_guide.planning import plan_step
 from hoop_guide.types import JointConfig
@@ -53,15 +54,6 @@ WAITING_HANDLE_ANGLE_STEP = math.radians(60.0)
 """Spacing of the handle angles the hoop may wait with, see
 find_waiting_run_schedules [rad]."""
 
-# About one turn of the table at 0.22 rad/s, by then every heading came.
-MAX_BOTTOM_HOLD = 30.0
-"""Longest time the simulated hoop follows the bottom waiting for a way up,
-see plan_way_up [s]."""
-
-WAY_UP_TRY_STEP = 1.0
-"""Time between two tries of the way up while the simulated hoop follows
-the bottom, see plan_way_up [s]."""
-
 WAIT_MARGIN = 2.0
 """Shortest planned time the hoop stands in the waiting pose before the
 start, for a move to it that takes longer than expected [s]."""
@@ -87,11 +79,6 @@ READY_FLAG_DELAY = 0.0
 GOOD_JOINT_MARGIN = math.radians(3.0)
 """Joint margin of a run of rod D after which no later start is tried, see
 find_waiting_run_schedules [rad]."""
-
-JOINT_MARGIN_TOLERANCE = math.radians(2.0)
-"""Starts whose joint limit margin is at most this much smaller than the
-best one count as equally good, the earliest of them is chosen, because
-the prediction gets worse with time [rad]."""
 
 _SYNC_INDEX = 0
 
@@ -134,28 +121,13 @@ class RunSchedule:
             point [s].
         joint_margin: Smallest joint margin of the run, see
             find_run_schedule [rad].
-        steps: Simulated steps from the start back to the synchronization
-            point, or to the bottom when the way up is not simulated.
+        steps: Simulated steps from the start down the rod and at the
+            bottom.
     """
 
     start_time: float
     joint_margin: float
     steps: tuple[SimulatedStep, ...]
-
-    @property
-    def departure_time(self) -> float | None:
-        """time.monotonic when the hoop leaves the bottom up the rod.
-
-        None when the way up is not simulated [s].
-        """
-        return next(
-            (
-                step.sent_time
-                for step in self.steps
-                if step.phase is RunPhase.UP
-            ),
-            None,
-        )
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -194,17 +166,18 @@ def find_run_schedule(  # noqa: PLR0913
     Tried every SEARCH_STEP from earliest_start to now + SEARCH_WINDOW.
     Until the start the hoop follows the synchronization point, which must
     stay reachable from now on, later starts are not tried
-    once it is not. From the start the run goes down the rod, follows the
-    last point for BOTTOM_WAIT and goes back up to the synchronization
-    point, every step planned by plan_step as PuzzleMode does. Every point
-    must also be reachable with its hoop turn within TIME_MARGIN of the
-    time it is reached.
+    once it is not. From the start the run goes down the rod and follows the
+    last point for BOTTOM_WAIT, every step planned by plan_step as
+    PuzzleMode does. The way back up is not simulated, the puzzle is solved
+    at the bottom and PuzzleMode goes up as far as it can. Every point must
+    also be reachable with its hoop turn within TIME_MARGIN of the time it
+    is reached.
 
-    The margin of a run is the smallest distance of a joint from its limit
-    or of the wrist from its singularity on the rod. Waiting at the
+    The margin of a run is the smallest distance of a joint from its limit,
+    of the wrist from its singularity or of a joint step from MAX_JOINT_STEP
+    on the rod. Waiting at the
     synchronization point does not count, a failure there only stops the
-    run. The earliest start within JOINT_MARGIN_TOLERANCE of the largest
-    margin wins.
+    run. The run with the largest margin wins, of equal ones the earliest.
 
     Args:
         planner: Path of the hoop.
@@ -267,7 +240,6 @@ def find_waiting_run_schedules(  # noqa: PLR0913
     find_run_schedule. The way back up is not required, the puzzle is solved
     at the bottom and the hoop goes up as far as it can, see PuzzleMode.
     The search ends after the first start with a run of GOOD_JOINT_MARGIN.
-    The way back up of the chosen run is planned by plan_way_up.
     Which run to take is decided after the search, see choose_waiting_start.
 
     Args:
@@ -311,7 +283,6 @@ def find_waiting_run_schedules(  # noqa: PLR0913
                 waiting_angles,
                 waiting_turn,
                 start_time,
-                should_go_back_up=False,
             )
             if schedule is not None:
                 waiting_starts.append(
@@ -329,66 +300,6 @@ def find_waiting_run_schedules(  # noqa: PLR0913
         ):
             break
     return tuple(waiting_starts)
-
-
-def plan_way_up(
-    planner: RodPlanner, kinematics: Kinematics, waiting_start: WaitingStart
-) -> WaitingStart:
-    """Returns the run with the way back up when one goes, else unchanged.
-
-    After the bottom the hoop keeps following the last path point. Every
-    WAY_UP_TRY_STEP it is tried whether the whole way up to the
-    synchronization point goes from there, for at most MAX_BOTTOM_HOLD.
-    Going up right away did not go in any run of rod D at the lab table
-    position of 2026-12-01, waiting at the bottom did in some. Done for the
-    chosen run only, for all runs found it made the search 3 times longer.
-    The joint margin of the run then counts the steps up too.
-
-    Args:
-        planner: Path of the hoop.
-        kinematics: Joint configurations and speeds of the robot.
-        waiting_start: Run that ends at the bottom, see
-            find_waiting_run_schedules.
-    """
-    schedule = waiting_start.schedule
-    last_step = schedule.steps[-1]
-    last_index = planner.point_count - 1
-    time = last_step.arrival_time + READY_FLAG_DELAY
-    angles, turn = last_step.joint_angles, last_step.hoop_turn
-    hold_steps: list[SimulatedStep] = []
-    margin = schedule.joint_margin
-    next_try_time = time
-    while time <= last_step.arrival_time + MAX_BOTTOM_HOLD:
-        if time >= next_try_time:
-            way_up = _simulate_way_up(planner, kinematics, time, angles, turn)
-            if way_up is not None:
-                up_steps, up_margin = way_up
-                return dataclasses.replace(
-                    waiting_start,
-                    schedule=dataclasses.replace(
-                        schedule,
-                        joint_margin=min(margin, up_margin),
-                        steps=(*schedule.steps, *hold_steps, *up_steps),
-                    ),
-                )
-            next_try_time = time + WAY_UP_TRY_STEP
-        try:
-            step, step_margin = _simulate_step(
-                planner,
-                kinematics,
-                RunPhase.BOTTOM,
-                last_index,
-                time,
-                angles,
-                turn,
-            )
-        except (NoJointConfigError, ValueError):
-            return waiting_start
-        hold_steps.append(step)
-        margin = min(margin, step_margin)
-        time = step.arrival_time + READY_FLAG_DELAY
-        angles, turn = step.joint_angles, step.hoop_turn
-    return waiting_start
 
 
 def get_turn_time(angular_velocity: float) -> float:
@@ -444,9 +355,8 @@ def choose_waiting_start(
     A run whose hoop would not stand WAIT_MARGIN in the waiting pose before
     the start is moved by whole turns of the table, the same run goes
     through then, the rod was checked in every heading. Without a turn
-    within MAX_WAITING_SEARCH_WINDOW it is left out. Of the runs, the
-    earliest within JOINT_MARGIN_TOLERANCE of the largest joint margin, as
-    in find_run_schedule.
+    within MAX_WAITING_SEARCH_WINDOW it is left out. Of the runs, the one
+    with the largest joint margin, as in find_run_schedule.
 
     Args:
         waiting_starts: Runs from find_waiting_run_schedules.
@@ -581,21 +491,15 @@ def _shift(waiting_start: WaitingStart, time_shift: float) -> WaitingStart:
 
 
 def _choose_schedule(schedules: list[RunSchedule]) -> RunSchedule | None:
-    """Returns the earliest run with about the largest joint margin.
+    """Returns the run with the largest joint margin.
 
-    Within JOINT_MARGIN_TOLERANCE of it, None when there is no run.
+    Of equal margins the first, the earliest start. None when there is no
+    run. Until 2026-12-01 the earliest run within 2 deg of the largest
+    margin was taken, it took 0.9 deg over 2.9 deg.
     """
     if not schedules:
         return None
-    good_enough = (
-        max(schedule.joint_margin for schedule in schedules)
-        - JOINT_MARGIN_TOLERANCE
-    )
-    return next(
-        schedule
-        for schedule in schedules
-        if schedule.joint_margin >= good_enough
-    )
+    return max(schedules, key=lambda schedule: schedule.joint_margin)
 
 
 def _get_rod_points_during(
@@ -615,18 +519,16 @@ def _get_rod_points_during(
     )
 
 
-def _simulate_run(  # noqa: PLR0913
+def _simulate_run(
     planner: RodPlanner,
     kinematics: Kinematics,
     joint_angles: JointConfig,
     hoop_turn: HoopTurn,
     start_time: float,
-    *,
-    should_go_back_up: bool = True,
 ) -> RunSchedule | None:
-    """Simulates the run from start_time, None when a step does not go.
+    """Simulates the run from start_time down to the bottom.
 
-    Without should_go_back_up the run ends at the bottom.
+    None when a step does not go.
     """
     last_index = planner.point_count - 1
     time, angles, turn = start_time, joint_angles, hoop_turn
@@ -651,44 +553,7 @@ def _simulate_run(  # noqa: PLR0913
             simulate(RunPhase.BOTTOM, last_index)
     except (NoJointConfigError, ValueError):
         return None
-    if should_go_back_up:
-        way_up = _simulate_way_up(planner, kinematics, time, angles, turn)
-        if way_up is None:
-            return None
-        up_steps, up_margin = way_up
-        steps.extend(up_steps)
-        margin = min(margin, up_margin)
     return RunSchedule(start_time, margin, tuple(steps))
-
-
-def _simulate_way_up(
-    planner: RodPlanner,
-    kinematics: Kinematics,
-    time: float,
-    joint_angles: JointConfig,
-    hoop_turn: HoopTurn,
-) -> tuple[tuple[SimulatedStep, ...], float] | None:
-    """Simulates the way up from the bottom, sent at time [s].
-
-    Returns:
-        The steps up to the synchronization point and their smallest joint
-        margin [rad], None when a step does not go.
-    """
-    steps: list[SimulatedStep] = []
-    margin = math.inf
-    angles, turn = joint_angles, hoop_turn
-    try:
-        for index in range(planner.point_count - 2, _SYNC_INDEX - 1, -1):
-            step, step_margin = _simulate_step(
-                planner, kinematics, RunPhase.UP, index, time, angles, turn
-            )
-            steps.append(step)
-            margin = min(margin, step_margin)
-            time = step.arrival_time + READY_FLAG_DELAY
-            angles, turn = step.joint_angles, step.hoop_turn
-    except (NoJointConfigError, ValueError):
-        return None
-    return tuple(steps), margin
 
 
 def _simulate_step(  # noqa: PLR0913, PLR0917
@@ -704,7 +569,7 @@ def _simulate_step(  # noqa: PLR0913, PLR0917
 
     Returns:
         The step and the smallest joint margin around its arrival, see
-        get_joint_margin [rad].
+        get_joint_margin, or step margin, see get_step_margin [rad].
 
     Raises:
         NoJointConfigError: The point is not reachable around the arrival.
@@ -718,7 +583,10 @@ def _simulate_step(  # noqa: PLR0913, PLR0917
         joint_angles,
         hoop_turn=hoop_turn,
     )
-    joint_margin = get_joint_margin(step.joint_angles, kinematics.joint_limits)
+    joint_margin = min(
+        get_joint_margin(step.joint_angles, kinematics.joint_limits),
+        get_step_margin(joint_angles, step.joint_angles),
+    )
     for time_offset in (-TIME_MARGIN, TIME_MARGIN):
         nearby_pose = planner.get_hoop_pose(
             step.arrival_time + time_offset, index, step.hoop_turn
@@ -732,6 +600,7 @@ def _simulate_step(  # noqa: PLR0913, PLR0917
         joint_margin = min(
             joint_margin,
             get_joint_margin(nearby_angles, kinematics.joint_limits),
+            get_step_margin(joint_angles, nearby_angles),
         )
     simulated_step = SimulatedStep(
         phase=phase,

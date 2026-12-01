@@ -33,6 +33,7 @@ from hoop_guide.planning import WristSingularityError
 from hoop_guide.planning import check_joint_step
 from hoop_guide.planning import check_wrist_bend
 from hoop_guide.planning import choose_hoop_turn
+from hoop_guide.planning import get_step_margin
 from hoop_guide.planning import plan_step
 from hoop_guide.planning import turn_hoop
 from hoop_guide.plate import PlatePose
@@ -943,26 +944,31 @@ def bend_grows_with_handle_angle(bonus_from=None):
     """Wrist bend of FakeKinematics at the free end of rod D.
 
     There the handle angle turns the handle from the plate y axis toward
-    down, so the bend grows with the angle. From bonus_from on it is much
-    larger.
+    down, so the bend grows with the angle. It starts just bent enough, so
+    the joint margin, not the size of the step, is the smaller margin.
     """
 
     def wrist_bend(pose):
         handle_angle = math.asin(float(np.clip(-pose[2, 0], -1.0, 1.0)))
-        if bonus_from is not None and handle_angle >= bonus_from - 1e-9:
-            return 5.0
-        return 1.0 + handle_angle
+        return START_WRIST_BEND + 0.5 * handle_angle
 
     return wrist_bend
 
 
-def choose_at_the_free_end(planner, wrist_bend, can_flip=False):
+START_WRIST_BEND = 0.3  # [rad]
+
+
+def choose_at_the_free_end(
+    planner, kinematics, can_flip=False, start_angles=None
+):
     turn, _ = choose_hoop_turn(
         planner,
-        FakeKinematics(wrist_bend=wrist_bend),
+        kinematics,
         1,
         0.0,
-        JointConfig(np.r_[0.0, 1.0, 0.0, 0.0, 1.0, 0.0]),
+        JointConfig(np.r_[0.0, 1.0, 0.0, 0.0, START_WRIST_BEND, 0.0])
+        if start_angles is None
+        else start_angles,
         previous_turn=HoopTurn(),
         can_flip=can_flip,
     )
@@ -971,33 +977,56 @@ def choose_at_the_free_end(planner, wrist_bend, can_flip=False):
 
 def test_rod_d_turn_with_more_joint_margin_within_the_window_is_chosen():
     turn = choose_at_the_free_end(
-        make_planner(Puzzle.D), bend_grows_with_handle_angle()
+        make_planner(Puzzle.D),
+        FakeKinematics(wrist_bend=bend_grows_with_handle_angle()),
     )
 
     assert turn.handle_angle == pytest.approx(MARGIN_TURN_WINDOW)
 
 
-def test_rod_d_turn_beyond_the_window_is_not_chosen():
-    beyond = MARGIN_TURN_WINDOW + HANDLE_ANGLE_STEP
+def test_rod_d_turns_beyond_the_window_are_not_tried():
+    kinematics = FakeKinematics(wrist_bend=bend_grows_with_handle_angle())
+
+    choose_at_the_free_end(make_planner(Puzzle.D), kinematics)
+
+    # The previous turn and the handle angles within the window both ways.
+    window_steps = round(MARGIN_TURN_WINDOW / HANDLE_ANGLE_STEP)
+    assert len(kinematics.tried_handles) == 1 + 2 * window_steps
+
+
+def test_rod_d_turn_with_a_smaller_step_is_chosen_when_steps_limit():
+    # The wrist is far from its limits, the size of the step decides. The
+    # joints are already where the handle turned by the window puts them.
+    bend = 2.0
+    turned = MARGIN_TURN_WINDOW
+    start_angles = JointConfig(
+        np.r_[0.0, math.cos(turned), -math.sin(turned), 0.0, bend, 0.0]
+    )
+
     turn = choose_at_the_free_end(
-        make_planner(Puzzle.D), bend_grows_with_handle_angle(beyond)
+        make_planner(Puzzle.D),
+        FakeKinematics(wrist_bend=lambda pose: bend),
+        start_angles=start_angles,
     )
 
-    assert turn.handle_angle == pytest.approx(MARGIN_TURN_WINDOW)
+    assert turn.handle_angle == pytest.approx(turned)
 
 
 def test_rod_d_move_from_home_takes_the_nearest_turn():
     turn = choose_at_the_free_end(
-        make_planner(Puzzle.D), bend_grows_with_handle_angle(), can_flip=True
+        make_planner(Puzzle.D),
+        FakeKinematics(wrist_bend=bend_grows_with_handle_angle()),
+        can_flip=True,
     )
 
     assert turn.handle_angle == pytest.approx(0.0)
 
 
-def test_equal_margins_keep_the_previous_turn():
-    turn = choose_at_the_free_end(make_planner(Puzzle.D), lambda pose: 1.0)
+def test_step_margin_is_what_is_left_of_the_largest_joint_step():
+    start = JointConfig(np.zeros(6))
+    target = JointConfig(np.r_[0.1, -0.3, 0.0, 0.0, 0.2, 0.0])
 
-    assert turn.handle_angle == pytest.approx(0.0)
+    assert get_step_margin(start, target) == pytest.approx(MAX_JOINT_STEP - 0.3)
 
 
 def test_other_rods_take_the_nearest_turn_that_goes():

@@ -209,6 +209,15 @@ def get_joint_margin(
     return min(limit_margin, get_wrist_margin(joint_angles))
 
 
+def get_step_margin(start: JointConfig, target: JointConfig) -> float:
+    """Returns how much more a joint could turn in the step [rad].
+
+    MAX_JOINT_STEP minus the largest change of a joint from start to target,
+    negative when a joint turns by more.
+    """
+    return MAX_JOINT_STEP - float(np.max(np.abs(target - start)))
+
+
 def check_wrist_bend(joint_angles: JointConfig) -> None:
     """Checks that the wrist is not near its singularity.
 
@@ -695,7 +704,10 @@ def choose_hoop_turn(  # noqa: PLR0913
     The nearest turn that goes is taken, unless the planner has a
     turn_window. Then of the turns that go and change at most turn_window
     more than it, the one with the largest joint margin (get_joint_margin)
-    is taken, of equal margins the one that changes less. Taking the
+    and step margin (get_step_margin), the smaller of the two, is taken, of
+    equal margins the one that changes less. In the lab on 2026-12-01 a
+    run of rod D planned with a step of joint 4 of 42 deg needed 112 deg a
+    step later. Taking the
     nearest turn kept the hoop turned until a joint got to its limit, the
     runs of rod D had no joint margin left. A penalty on the change of 0.05
     or 0.1 rad of margin per rad of change gave less margin in the offline
@@ -744,9 +756,12 @@ def choose_hoop_turn(  # noqa: PLR0913
             return hoop_turn, target_angles
         if nearest_change is None:
             nearest_change = change
-        joint_margin = get_joint_margin(target_angles, joint_limits)
-        if best is None or joint_margin > best[0]:
-            best = (joint_margin, hoop_turn, target_angles)
+        margin = min(
+            get_joint_margin(target_angles, joint_limits),
+            get_step_margin(joint_angles, target_angles),
+        )
+        if best is None or margin > best[0]:
+            best = (margin, hoop_turn, target_angles)
     if best is None:
         raise NoJointConfigError(
             f"No hoop turn reaches path point {index}: {last_error}"
