@@ -33,6 +33,7 @@ from hoop_guide.run_schedule import choose_waiting_start
 from hoop_guide.run_schedule import find_run_schedule
 from hoop_guide.run_schedule import find_waiting_run_schedules
 from hoop_guide.run_schedule import get_turn_time
+from hoop_guide.run_schedule import plan_way_up
 from hoop_guide.run_schedule import retime_waiting_start
 from hoop_guide.types import Homography
 from hoop_guide.types import JointConfig
@@ -251,6 +252,7 @@ class PuzzleMode:
         self._table_motion: TableMotion | None = None
         self._plate_samples: tuple[tuple[float, PlatePose], ...] = ()
         self._planned_sent_times: dict[tuple[RunPhase, int], float] = {}
+        self._departure_time: float | None = None
 
     def run(self, puzzle: Puzzle) -> None:
         """Goes through the rod of the puzzle, until done or stopped.
@@ -272,6 +274,7 @@ class PuzzleMode:
                 return
             self._table_motion = table_motion
             self._planned_sent_times = {}
+            self._departure_time = None
             planner = RodPlanner(puzzle, table_motion, plate_height)
             if puzzle is Puzzle.D:
                 started_planner = self._wait_at_the_start(planner)
@@ -494,6 +497,19 @@ class PuzzleMode:
                 " again, c to stop."
             )
             return None
+        waiting_start = plan_way_up(planner, self._motion, waiting_start)
+        departure_time = waiting_start.schedule.departure_time
+        if departure_time is None:
+            self._info(
+                "No way back up was found, the hoop will go up as far as it"
+                " can."
+            )
+        else:
+            self._info(
+                "The hoop will leave the bottom"
+                f" {departure_time - waiting_start.schedule.start_time:.1f} s"
+                " after the start."
+            )
         refined_planner = self._refine_table_motion(
             planner, waiting_start.schedule.start_time
         )
@@ -589,6 +605,7 @@ class PuzzleMode:
         The real steps on the rod are compared with them, see _log_check.
         """
         self._log_schedule(schedule, search_time)
+        self._departure_time = schedule.departure_time
         self._planned_sent_times = {}
         for step in schedule.steps:
             self._planned_sent_times.setdefault(
@@ -619,7 +636,11 @@ class PuzzleMode:
         )
 
     def _go_down(self, planner: RodPlanner, last_index: int) -> int:
-        """Goes down the rod, returns the last path point reached."""
+        """Goes down the rod, returns the last path point reached.
+
+        At the bottom the hoop follows the last point for BOTTOM_WAIT, or
+        until the simulated way up leaves when that is later.
+        """
         self._info("Going down the rod, press c to go back out.")
         reached_index = _SYNC_INDEX
         try:
@@ -629,7 +650,12 @@ class PuzzleMode:
                     return reached_index
                 self._step(planner, index, phase=RunPhase.DOWN)
                 reached_index = index
-            wait_end = self._clock.now() + BOTTOM_WAIT
+            wait_end = max(
+                self._clock.now() + BOTTOM_WAIT,
+                self._departure_time
+                if self._departure_time is not None
+                else -math.inf,
+            )
             while self._clock.now() < wait_end:
                 if self._keyboard.poll_key() is Key.STOP:
                     self._info("Stopped, going back out.")

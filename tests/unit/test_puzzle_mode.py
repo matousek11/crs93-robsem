@@ -963,3 +963,26 @@ def test_rod_d_waiting_pose_of_the_refined_motion_out_of_reach_searches_again():
 
     assert "refined table motion is out of reach" in run.reporter.warnings[0]
     assert run.motion.moves == []
+
+
+def test_rod_d_follows_the_bottom_until_the_simulated_way_up_leaves():
+    # In the search the sync point goes only far from the robot, so the
+    # simulated way up waits at the bottom for that heading.
+    def is_reachable_in_search(pose, time):
+        is_sync_point = math.dist(pose[:2, 3], ROTATION_CENTER) > 0.17
+        return not is_sync_point or pose[0, 3] >= ROTATION_CENTER[0] + 0.1
+
+    run = run_rod_d(
+        timed_keys=[(ENTER_TIME, Key.ENTER)],
+        is_reachable_in_search=is_reachable_in_search,
+    )
+
+    at_bottom = [
+        time
+        for time, pose in run.motion.moves
+        if pose[2, 3] == pytest.approx(BOTTOM_HEIGHT)
+    ]
+    assert at_bottom[-1] - at_bottom[0] > 2 * BOTTOM_WAIT
+    assert run.motion.heights()[-1] == pytest.approx(ROD_D_SYNC_HEIGHT)
+    assert run.reporter.warnings == []
+    assert run.robot.home_count == 1
