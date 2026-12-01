@@ -7,7 +7,13 @@ from hoop_guide.app import App
 from hoop_guide.cli import Config
 from hoop_guide.rods import Puzzle
 
-MODE_KEYS = {"1": Puzzle.A1, "2": Puzzle.A2, "3": Puzzle.B, "4": Puzzle.C, "5": Puzzle.D}
+MODE_KEYS = {
+    "1": Puzzle.A1,
+    "2": Puzzle.A2,
+    "3": Puzzle.B,
+    "4": Puzzle.C,
+    "5": Puzzle.D,
+}
 HARDWARE_ACTIONS = {"6": "soft_home", "7": "release", "8": "reset_motors"}
 
 

@@ -299,14 +299,26 @@ def test_path_starts_at_the_sync_point_beyond_the_free_end():
 
 
 @pytest.mark.parametrize(
-    "puzzle", [Puzzle.A1, Puzzle.B, Puzzle.C, Puzzle.D], ids=lambda p: p.value
+    ("puzzle", "rod_x_at_stop_height"),
+    [
+        (Puzzle.A1, 0.0),
+        (Puzzle.B, 0.0),
+        (Puzzle.C, 0.0),
+        # On the diagonal of rod D from (0, 0.03) to (-0.015, 0.045).
+        (Puzzle.D, -0.01),
+    ],
+    ids=["A1", "B", "C", "D"],
 )
-def test_path_ends_at_the_stop_height_above_the_plate_center(puzzle):
+def test_path_ends_on_the_rod_at_the_stop_height(puzzle, rod_x_at_stop_height):
     hoop_poses = make_planner(puzzle).update(0.0, 0)
 
     np.testing.assert_allclose(
         position(hoop_poses[-1]),
-        (*PLATE_CENTER, PLATE_HEIGHT + STOP_HEIGHT),
+        (
+            PLATE_CENTER[0] + rod_x_at_stop_height,
+            PLATE_CENTER[1],
+            PLATE_HEIGHT + STOP_HEIGHT,
+        ),
         atol=1e-12,
     )
 
@@ -342,8 +354,12 @@ def test_rod_d_handle_rotates_with_plate_without_flipping():
     expected_handle = (-math.sin(plate_heading), math.cos(plate_heading), 0.0)
 
     for hoop_pose in hoop_poses:
-        np.testing.assert_allclose(handle(hoop_pose), expected_handle, atol=1e-12)
-        assert float(handle(hoop_pose) @ hoop_axis(hoop_pose)) == pytest.approx(0.0, abs=1e-12)
+        np.testing.assert_allclose(
+            handle(hoop_pose), expected_handle, atol=1e-12
+        )
+        assert float(handle(hoop_pose) @ hoop_axis(hoop_pose)) == pytest.approx(
+            0.0, abs=1e-12
+        )
 
 
 def test_hoop_axis_points_along_a_straight_rod_toward_the_plate():
