@@ -862,3 +862,41 @@ def test_rod_d_arrival_after_the_start_returns_home_without_going_down():
     assert "after the start, returning home" in run.reporter.warnings[0]
     assert len(run.motion.moves) == 1
     assert run.robot.home_count == 1
+
+
+def test_stale_step_plan_is_not_sent_after_slow_kinematics():
+    """A slow IK computation cannot cause a command for a past arrival."""
+    run = Run(choice_time=0.60)
+    motion = TableMotion(
+        0.5, 0.0, 0.2, 0.0, PlatePose(0.5, 0.0, 0.0)
+    )
+    planner = RodPlanner(Puzzle.C, motion, PLATE_HEIGHT)
+
+    with pytest.raises(NoJointConfigError, match="(outdated|expired|stale)"):
+        run.mode._step(planner, 0, can_flip=True)
+
+    assert run.motion.moves == []
+
+
+def test_stale_step_plan_is_retried_with_fresh_timestamp():
+    """The planner retries after an initial slow IK estimate."""
+    run = Run()
+    motion = TableMotion(
+        0.5, 0.0, 0.2, 0.0, PlatePose(0.5, 0.0, 0.0)
+    )
+    planner = RodPlanner(Puzzle.C, motion, PLATE_HEIGHT)
+    original_choose = run.motion.choose_joint_config
+    calls = 0
+
+    def slow_first_choice(hoop_pose, joint_angles):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            run.clock.time += 0.60
+        return original_choose(hoop_pose, joint_angles)
+
+    run.motion.choose_joint_config = slow_first_choice
+    run.mode._step(planner, 0, can_flip=True)
+
+    assert calls >= 2
+    assert len(run.motion.moves) == 1

@@ -4,6 +4,7 @@ import dataclasses
 import functools
 import math
 import logging
+import time
 from collections.abc import Iterator
 from typing import Protocol
 
@@ -228,8 +229,18 @@ class Planning:
         picked_config = self.choose_joint_config(
             hoop_pose, self.robot.get_joint_angles()
         )
+        world = self._collision_world
+        if (
+            getattr(self.robot, "is_real", False)
+            and world is not None
+            and world.end_time is not None
+            and time.monotonic() >= world.end_time
+        ):
+            raise CollisionSetupError(
+                "Predicted arrival expired during IK/collision validation. "
+                "No robot command was sent."
+            )
 
-        # 5. move robot to new configurations
         self.robot.set_joint_angles(picked_config)
 
     @property

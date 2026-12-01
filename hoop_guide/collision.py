@@ -99,7 +99,11 @@ class CollisionWorld:
         if (not math.isfinite(self.start_time) or
                 not math.isfinite(self.end_time) or
                 self.end_time < self.start_time):
-            raise CollisionModelNotReady("Invalid predicted motion interval.")
+            raise CollisionModelNotReady(
+                "Invalid predicted motion interval: "
+                f"start={self.start_time!r} s, end={self.end_time!r} s. "
+                "The predicted arrival must not precede the move start."
+            )
         return self.motion.predict(
             self.start_time + fraction * (self.end_time - self.start_time)
         )

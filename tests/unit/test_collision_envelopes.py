@@ -206,3 +206,41 @@ def test_unverified_real_motion_with_plate_pose_sends_nothing():
     with pytest.raises(NoJointConfigError, match="not lab-verified"):
         planner.move_to_ik(Pose(np.eye(4)))
     assert robot.commands == []
+
+
+def test_invalid_predicted_motion_interval_reports_times():
+    motion = TableMotion(
+        0.0, 0.0, 0.2, 0.0, PlatePose(0.55, 0.0, 0.0)
+    )
+    world = CollisionWorld(
+        PlatePose(0.55, 0.0, 0.0), 0.35, Puzzle.A1,
+        motion=motion, start_time=10.4, end_time=10.2,
+    )
+
+    with pytest.raises(CollisionModelNotReady, match="start=10.4.*end=10.2"):
+        world.pose_at(0.5)
+
+
+def test_real_move_is_blocked_if_arrival_expires_during_collision_check(
+    monkeypatch,
+):
+    from hoop_guide import planning
+    from hoop_guide.planning import CollisionSetupError
+    from hoop_guide.planning import Planning
+
+    robot = FakeMotionRobot([_angles(0.0)])
+    planner = Planning(robot)
+    planner.collision_check = CollisionCheck(robot, is_verified=True)
+    motion = TableMotion(0.55, 0.0, 0.2, 0.0, WORLD.plate)
+    planner.set_collision_world(
+        CollisionWorld(
+            WORLD.plate, WORLD.plate_top_z, Puzzle.A1,
+            motion=motion, start_time=9.0, end_time=10.0,
+        )
+    )
+    monkeypatch.setattr(planning.time, "monotonic", lambda: 10.1)
+
+    with pytest.raises(CollisionSetupError, match="expired during"):
+        planner.move_to_ik(Pose(np.eye(4)))
+
+    assert robot.commands == []
