@@ -56,6 +56,7 @@ Every run creates a folder `runs/<date_time>/` with `app.log`. Everything the ap
 | Release | Engages the brakes and disconnects feedback. Wait until the robot stops and do not use it above the work surface, the arm can slightly drop. | Required before entering the safety cage. |
 | Reset motors | Resets motors in an error state. | Recovery after a motor error (flashing green and red LED). |
 | Manual move | Moves the hoop from the keyboard and records calibration points, see below. Only with the real robot. | Calibration of the camera without preparing poses in advance. |
+| Rod check D | Moves the hoop onto rod D of a standing table where the model has it, see below. Only with the real robot. | Finds errors of the marker positions, the homography, the plate height or the rod model, which the puzzle logs cannot show. |
 | Quit | Same as Ctrl+C. | |
 
 Soft home, Release and Reset motors are blocked with the virtual robot, they need the controller.
@@ -113,6 +114,16 @@ The table shows the target and the current position of the hoop center in the ro
 - After 9 points the homography is computed. It is saved to `config/homography.json` only when its error on the 9 points is at most 10 mm, otherwise the file stays as it was. In both cases the points are dropped and counting starts again.
 - The camera window uses the new homography after the application is restarted.
 - Leaving the mode drops the recorded points.
+
+## Rod check
+
+The puzzle logs compare the hoop from the joint angles with the rod from the markers, the homography and the rod model. Both come from models, so an error in them makes the robot follow a rod that is somewhere else, while the logs look fine. On 2026-12-02 the plate was within 2° of its prediction and the hoop within 2 mm of the predicted rod, yet the rod nearly hit the hoop.
+
+1. Stop the table, rod D on the plate.
+2. Rod check D measures the standing plate from 10 frames. When it moved by more than 0.5° or 2 mm between them, it asks to stop the table.
+3. Enter moves the hoop to the synchronization point 5 cm before the free end, Enter to the free end, so the rod should go through the hoop center. Each time the log and the screen have the planned hoop center and the one from the measured joint angles.
+4. Measure how far the rod is from the hoop center, along the robot x and y axes, then Enter or c moves the hoop back to the synchronization point.
+5. Repeat with the plate turned to 2 or 3 other headings. An offset in the same direction of the robot frame every time points to the homography or the plate height, one that turns with the plate to the marker positions or the rod model. No offset points back to the timing, e.g. `CAMERA_LATENCY`.
 
 ## Keys
 

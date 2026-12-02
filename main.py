@@ -21,6 +21,7 @@ from hoop_guide.planning import Planning
 from hoop_guide.plate import PlatePose
 from hoop_guide.plate import estimate_plate_pose
 from hoop_guide.puzzle_mode import PuzzleMode
+from hoop_guide.rod_check import RodCheck
 from hoop_guide.types import Homography
 from hoop_guide.ui import RichManualDisplay
 from hoop_guide.ui import RichUI
@@ -87,6 +88,14 @@ def main() -> int:
                 DEFAULT_HOMOGRAPHY_FILE,
             )
             extra_actions.append(("Manual move", manual_mode.run))
+            rod_check = RodCheck(
+                Planning(robot),
+                camera_stream,
+                TerminalKeyReader(),
+                ui,
+                homography=homography,
+            )
+            extra_actions.append(("Rod check D", rod_check.run))
         App(
             config,
             robot,
