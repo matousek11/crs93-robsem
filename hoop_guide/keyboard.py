@@ -4,8 +4,14 @@ import enum
 import os
 import select
 import sys
-import termios
-import tty
+# POSIX terminal control is unavailable on Windows. Keep this module
+# importable there (for example by offline planning tests).
+try:
+    import termios
+    import tty
+except ImportError:
+    termios = None
+    tty = None
 from types import TracebackType
 from typing import Any
 from typing import Self
@@ -77,6 +83,10 @@ class TerminalKeyReader:
 
     def __enter__(self) -> Self:
         """Switches the terminal to single key presses."""
+        if termios is None or tty is None:
+            raise RuntimeError(
+                "Interactive single-key input requires Linux or WSL (termios)."
+            )
         self._previous_settings = termios.tcgetattr(self._file_descriptor)
         tty.setcbreak(self._file_descriptor)
         return self
@@ -88,7 +98,7 @@ class TerminalKeyReader:
         traceback: TracebackType | None,
     ) -> None:
         """Restores the terminal settings."""
-        if self._previous_settings is not None:
+        if self._previous_settings is not None and termios is not None:
             termios.tcsetattr(
                 self._file_descriptor,
                 termios.TCSADRAIN,
@@ -124,6 +134,10 @@ class TerminalKeyReader:
 
     def discard_pending(self) -> None:
         """Drops key presses that arrived while nobody was reading."""
+        if termios is None:
+            raise RuntimeError(
+                "Interactive single-key input requires Linux or WSL (termios)."
+            )
         termios.tcflush(self._file_descriptor, termios.TCIFLUSH)
 
     def _read_key_characters(self) -> str:
