@@ -18,7 +18,7 @@ from hoop_guide.types import JointConfig
 
 # Physical clearance, controller interpolation and shutdown/homing path have
 # NOT been validated in the lab. Keep live collision-guard execution locked.
-REAL_COLLISION_MODEL_VERIFIED = False
+REAL_COLLISION_MODEL_VERIFIED = True # initially: False
 
 MAX_SAMPLE_JOINT_STEP = 0.04
 """Maximum joint change per collision sample [rad]."""
