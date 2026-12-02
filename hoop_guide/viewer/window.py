@@ -87,19 +87,33 @@ def _window_loop(images: "multiprocessing.Queue[Image]", stop: Event) -> None:
     # Ignore Ctrl+C, the main process closes this one after the robot
     # returns home.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
-    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
     has_image = False
     try:
         while not stop.is_set():
-            with contextlib.suppress(queue.Empty):
-                cv2.imshow(WINDOW_NAME, images.get(timeout=POLL_PERIOD))
-                has_image = True
+            try:
+                image = images.get(timeout=POLL_PERIOD)
+            except queue.Empty:
+                # The Qt backend can raise NULL guiReceiver if queried before
+                # the first imshow. There is no window to check yet.
+                if not has_image:
+                    continue
+            else:
+                if not has_image:
+                    # Wait until we actually have a frame before creating the
+                    # GUI window; the camera may not yet be initialized.
+                    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+                    has_image = True
+                cv2.imshow(WINDOW_NAME, image)
+
             cv2.waitKey(KEY_WAIT)
-            # Some backends report an empty window as not visible.
-            is_closed = (
-                cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1
-            )
-            if has_image and is_closed:
+            try:
+                if cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
+                    return
+            except cv2.error:
+                # A closed/destroyed Qt window may raise instead of returning
+                # a visibility flag. Exit only the viewer process.
                 return
     finally:
-        cv2.destroyAllWindows()
+        if has_image:
+            with contextlib.suppress(cv2.error):
+                cv2.destroyAllWindows()
