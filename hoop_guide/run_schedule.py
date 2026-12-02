@@ -160,6 +160,8 @@ def find_run_schedule(  # noqa: PLR0913
     now: float,
     earliest_start: float,
     collision_scene: "CollisionScene | None" = None,
+    lead_time_bias: float = 0.0,
+    guard_prepare_lead: float = GUARD_PREPARE_LEAD,
 ) -> RunSchedule | None:
     """Returns the run down the rod with the most joint margin.
 
@@ -214,12 +216,15 @@ def find_run_schedule(  # noqa: PLR0913
         candidate_start_angles = JointConfig(np.asarray(joint_angles).copy())
         if collision_scene is None:
             schedule = _simulate_run(
-                planner, kinematics, joint_angles, hoop_turn, start_time
+                planner, kinematics, joint_angles, hoop_turn, start_time,
+                lead_time_bias=lead_time_bias,
+                guard_prepare_lead=guard_prepare_lead,
             )
         else:
             schedule = _simulate_run(
                 planner, kinematics, joint_angles, hoop_turn, start_time,
-                guarded=True,
+                guarded=True, lead_time_bias=lead_time_bias,
+                guard_prepare_lead=guard_prepare_lead,
             )
         if schedule is not None:
             schedules.append(schedule)
@@ -452,6 +457,8 @@ def _simulate_run(
     start_time: float,
     *,
     guarded: bool = False,
+    lead_time_bias: float = 0.0,
+    guard_prepare_lead: float = GUARD_PREPARE_LEAD,
 ) -> RunSchedule | None:
     """Simulates the run from start_time, None when a step does not go."""
     last_index = planner.point_count - 1
@@ -463,7 +470,8 @@ def _simulate_run(
         nonlocal time, angles, turn, margin
         step, step_margin = _simulate_step(
             planner, kinematics, phase, index, time, angles, turn,
-            guarded=guarded,
+            guarded=guarded, lead_time_bias=lead_time_bias,
+            guard_prepare_lead=guard_prepare_lead,
         )
         steps.append(step)
         margin = min(margin, step_margin)
@@ -493,6 +501,8 @@ def _simulate_step(  # noqa: PLR0913, PLR0917
     hoop_turn: HoopTurn,
     *,
     guarded: bool = False,
+    lead_time_bias: float = 0.0,
+    guard_prepare_lead: float = GUARD_PREPARE_LEAD,
 ) -> tuple[SimulatedStep, float]:
     """Simulates PuzzleMode._step.
 
@@ -508,7 +518,7 @@ def _simulate_step(  # noqa: PLR0913, PLR0917
     # The simulation stores the command time (not preparation time), so
     # collision_schedule checks the intervening stationary wait separately.
     if guarded:
-        sent_time += GUARD_PREPARE_LEAD
+        sent_time += guard_prepare_lead
     step = plan_step(
         planner,
         kinematics,
@@ -516,6 +526,7 @@ def _simulate_step(  # noqa: PLR0913, PLR0917
         sent_time,
         joint_angles,
         hoop_turn=hoop_turn,
+        lead_time_bias=lead_time_bias,
     )
     joint_margin = _get_joint_margin(step.joint_angles, kinematics.joint_limits)
     for time_offset in (-TIME_MARGIN, TIME_MARGIN):

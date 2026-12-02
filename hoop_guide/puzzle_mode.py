@@ -1,5 +1,6 @@
 """Run of one puzzle: the hoop goes through the rod of the rotating plate."""
 
+import dataclasses
 import logging
 import math
 import time
@@ -34,6 +35,7 @@ from hoop_guide.run_schedule import WaitingStart
 from hoop_guide.run_schedule import choose_waiting_start
 from hoop_guide.run_schedule import find_run_schedule
 from hoop_guide.run_schedule import find_waiting_run_schedules
+from hoop_guide.sync_tracking import correct_phase
 from hoop_guide.types import Homography
 from hoop_guide.types import JointConfig
 from hoop_guide.types import Pose
@@ -76,6 +78,18 @@ ROD_VELOCITY_TIME = 0.1
 
 _SYNC_INDEX = 0
 _MILLIMETERS_PER_METER = 1000.0
+
+# Mode C is fully automatic; other puzzles preserve their existing controls.
+AUTO_SYNC_TIMEOUT = 75.0  # s, finite bound on following a moving rod
+AUTO_SEARCH_RETRY = 3.0  # s, avoid a busy loop of expensive search calls
+SYNC_POSITION_TOLERANCE = 0.012  # m; must be validated on the physical hoop
+SYNC_STABLE_STEPS = 2
+MAX_PLATE_OBSERVATION_AGE = 1.5  # s, require recent marker at entry
+MAX_BAD_PLATE_FRAMES = 3
+MAX_START_LATENESS = 0.35  # s; never commence far after the checked schedule
+AUTO_GUARD_PREPARE_LEAD = 1.20  # s; longer C-only IK/collision budget
+TIMING_ADAPTATION_GAIN = 0.25
+MAX_TIMING_BIAS = 0.5  # s, bounded by the current timing model uncertainty
 
 
 class PuzzleMotion(Kinematics, Protocol):
@@ -170,11 +184,11 @@ class SystemClock:
 class PuzzleMode:
     """Guides the hoop through the rod of the chosen puzzle.
 
-    A run measures the table motion from the first PLATE_SAMPLE_COUNT frames
-    with the plate, moves the hoop to the synchronization point above the
-    rod and follows the rotation there. Enter searches for a start whose
-    whole run goes through, see find_run_schedule, the hoop keeps following
-    the point until then. Then it goes down the rod point by point, follows
+    A run measures the table motion from PLATE_SAMPLE_COUNT camera frames,
+    moves to the synchronization point above the rod and follows its motion.
+    For puzzle C the start is searched automatically once measured tracking
+    is stable. Other modes keep their previous Enter-to-search behavior.
+    Then it goes down the rod point by point, follows
     the last point for BOTTOM_WAIT, goes back out to the synchronization
     point and returns home. Every step is aimed where the rod is when the
     robot arrives, the time of the move at full joint speeds times
@@ -230,6 +244,11 @@ class PuzzleMode:
         self._expected_search_time = INITIAL_SEARCH_TIME
         self._table_motion: TableMotion | None = None
         self._planned_sent_times: dict[tuple[RunPhase, int], float] = {}
+        self._auto_sync = False
+        self._last_plate_frame: float | None = None
+        self._last_accepted_plate_frame: float | None = None
+        self._bad_plate_frames = 0
+        self._lead_time_bias = 0.0
 
     def run(self, puzzle: Puzzle) -> None:
         """Goes through the rod of the puzzle, until done or stopped.
@@ -261,6 +280,11 @@ class PuzzleMode:
                 if self._collision_guard else None
             )
             self._planned_sent_times = {}
+            self._auto_sync = puzzle is Puzzle.C
+            self._last_plate_frame = None
+            self._last_accepted_plate_frame = None
+            self._bad_plate_frames = 0
+            self._lead_time_bias = 0.0
             planner = RodPlanner(puzzle, table_motion, plate_height)
             is_started = (
                 self._wait_at_the_start(planner)
@@ -322,31 +346,147 @@ class PuzzleMode:
         return tracker.motion
 
     def _synchronize(self, planner: RodPlanner) -> bool:
-        """Follows the synchronization point until the start, False if stopped.
+        """Follow the free end until a safe start, automatically for mode C.
 
-        Enter searches for a start whose whole run goes through, see
-        find_run_schedule. The hoop keeps following the point until then.
+        C requires consecutive, physically measured tracking matches before
+        the schedule starts. Enter continues to be used in the other modes.
         """
         self._info("Moving to the synchronization point.")
+        start_time: float | None = None
+        stable_steps = 0
+        next_search_time = 0.0
+        deadline = self._clock.now() + AUTO_SYNC_TIMEOUT
         try:
+            self._refresh_plate_prediction(planner)
             self._step(planner, _SYNC_INDEX, can_flip=True)
-            self._info(
-                "At the synchronization point. Press Enter to go down the rod,"
-                " c to stop."
-            )
-            start_time: float | None = None
-            while start_time is None or self._clock.now() < start_time:
+            if self._auto_sync:
+                self._info(
+                    "Automatic synchronization enabled (mode C). "
+                    "No Enter needed; c stops."
+                )
+            else:
+                self._info(
+                    "At the synchronization point. Press Enter to go down"
+                    " the rod, c to stop."
+                )
+            while True:
                 key = self._keyboard.poll_key()
                 if key is Key.STOP:
                     self._info("Stopped.")
                     return False
-                if key is Key.ENTER and start_time is None:
-                    start_time = self._find_start_time(planner)
+                if self._auto_sync and self._clock.now() >= deadline:
+                    self._warn(
+                        "Automatic synchronization timed out before a "
+                        "safe aligned start. No traversal commanded."
+                    )
+                    return False
+                self._refresh_plate_prediction(planner)
+                if not self._auto_sync:
+                    if key is Key.ENTER and start_time is None:
+                        start_time = self._find_start_time(planner)
                 self._step(planner, _SYNC_INDEX)
-            return True
+                if not self._auto_sync:
+                    if start_time is not None and self._clock.now() >= start_time:
+                        return True
+                    continue
+
+                # The robot's real pose, not merely the predicted IK target,
+                # must have converged to the moving start point.
+                aligned = self._sync_aligned(planner)
+                stable_steps = stable_steps + 1 if aligned else 0
+                now = self._clock.now()
+                if start_time is not None:
+                    if now >= start_time:
+                        if (stable_steps >= SYNC_STABLE_STEPS
+                                and now - start_time <= MAX_START_LATENESS):
+                            self._info("Start verified: proceeding down the rod.")
+                            return True
+                        self._warn(
+                            "Planned start missed (not aligned or too late); "
+                            "will search again instead of entering the rod."
+                        )
+                        start_time = None
+                        next_search_time = now + AUTO_SEARCH_RETRY
+                    continue
+                if (stable_steps >= SYNC_STABLE_STEPS
+                        and now >= next_search_time):
+                    start_time = self._find_start_time(planner)
+                    next_search_time = self._clock.now() + AUTO_SEARCH_RETRY
+                    # The search may take seconds. Never use pre-search
+                    # alignment as proof that the moving rod is aligned now.
+                    stable_steps = 0
         except (NoJointConfigError, ValueError) as error:
             self._warn(f"Synchronization point is out of reach: {error}")
             return False
+
+    def _refresh_plate_prediction(self, planner: RodPlanner) -> None:
+        """Use each fresh camera plate observation for a bounded phase update.
+
+        The fitted angular velocity and rotation center stay unchanged.
+        Outlier readings do not send the robot to another location.
+        """
+        if not self._auto_sync or self._frames is None:
+            return
+        frame = self._frames.latest
+        if frame is None or self._homography is None:
+            return
+        if self._last_plate_frame is not None and (
+            frame.timestamp <= self._last_plate_frame
+        ):
+            return
+        self._last_plate_frame = frame.timestamp
+        if not 0 <= self._clock.now() - frame.timestamp <= MAX_PLATE_OBSERVATION_AGE:
+            return
+        measured = estimate_plate_pose(frame.markers, self._homography)
+        if measured is None or self._table_motion is None:
+            return
+        correction = correct_phase(
+            self._table_motion, measured, frame.timestamp - CAMERA_LATENCY
+        )
+        logger.info(
+            "Camera phase: heading residual %+.2f deg, center %.1f mm, %s.",
+            math.degrees(correction.heading_error),
+            correction.center_error * _MILLIMETERS_PER_METER,
+            "accepted" if correction.accepted else "rejected",
+        )
+        if not correction.accepted:
+            self._bad_plate_frames += 1
+            return
+        self._bad_plate_frames = 0
+        self._last_accepted_plate_frame = frame.timestamp
+        self._table_motion = correction.motion
+        planner.update_table_motion(correction.motion)
+        if self._collision_scene is not None:
+            self._collision_scene = dataclasses.replace(
+                self._collision_scene, table_motion=correction.motion
+            )
+
+    def _sync_aligned(self, planner: RodPlanner) -> bool:
+        """Require recent camera data and real robot alignment at entry."""
+        now = self._clock.now()
+        if (self._bad_plate_frames >= MAX_BAD_PLATE_FRAMES
+                or self._last_accepted_plate_frame is None
+                or now - self._last_accepted_plate_frame
+                > MAX_PLATE_OBSERVATION_AGE):
+            logger.info("Sync check: recent trustworthy plate pose unavailable.")
+            return False
+        rod = planner.get_hoop_pose(now, _SYNC_INDEX)
+        later = planner.get_hoop_pose(now + ROD_VELOCITY_TIME, _SYNC_INDEX)
+        speed = (later[:3, 3] - rod[:3, 3]) / ROD_VELOCITY_TIME
+        offset, ahead = get_hoop_offset(
+            self._motion.get_hoop_pose(), rod,
+            (float(speed[0]), float(speed[1]), float(speed[2])),
+        )
+        aligned = offset <= SYNC_POSITION_TOLERANCE
+        logger.info(
+            "Sync tracking: %.1f mm transverse error, %+.1f mm ahead, "
+            "aligned=%s, timing bias=%+.3f s.",
+            offset * _MILLIMETERS_PER_METER,
+            ahead * _MILLIMETERS_PER_METER,
+            aligned,
+            self._lead_time_bias,
+        )
+        return aligned
 
     def _find_start_time(self, planner: RodPlanner) -> float | None:
         """Searches for a safe start and reports it, None when there is none.
@@ -368,21 +508,26 @@ class PuzzleMode:
             now=search_start,
             earliest_start=search_start + start_delay,
             collision_scene=self._collision_scene,
+            lead_time_bias=self._lead_time_bias,
+            guard_prepare_lead=(AUTO_GUARD_PREPARE_LEAD if self._auto_sync
+                                else GUARD_PREPARE_LEAD),
         )
         search_time = self._clock.now() - search_start
         self._expected_search_time = search_time
         if schedule is None:
             self._warn(
                 f"No run down the rod goes through within {SEARCH_WINDOW:.0f}"
-                " s, the hoop stays at the synchronization point. Press Enter"
-                " to search again, c to stop."
+                " s, the hoop stays at the synchronization point."
+                + (" Retrying automatically, c to stop." if self._auto_sync
+                   else " Press Enter to search again, c to stop.")
             )
             return None
         if schedule.start_time < self._clock.now():
             self._warn(
                 f"The search took {search_time:.1f} s, longer than the"
                 f" {start_delay:.1f} s expected, and the start has passed."
-                " Press Enter to search again, c to stop."
+                + (" Retrying automatically, c to stop." if self._auto_sync
+                   else " Press Enter to search again, c to stop.")
             )
             return None
         self._accept_schedule(schedule, search_time)
@@ -600,6 +745,8 @@ class PuzzleMode:
                 is sent.
             ValueError: The planner cannot give a pose for the point.
         """
+        if self._auto_sync:
+            self._refresh_plate_prediction(planner)
         if self._collision_scene is None:
             sent_time = self._clock.now()
             step = plan_step(
@@ -610,6 +757,7 @@ class PuzzleMode:
                 self._motion.get_joint_angles(),
                 hoop_turn=self._hoop_turn,
                 can_flip=can_flip,
+                lead_time_bias=self._lead_time_bias,
             )
             self._motion.move_to_ik(step.hoop_pose)
         else:
@@ -620,18 +768,34 @@ class PuzzleMode:
                 raise NoJointConfigError("Collision-guard motion API missing.")
             for attempt in range(2):
                 preparation_time = self._clock.now()
-                sent_time = preparation_time + GUARD_PREPARE_LEAD
-                starting_angles = self._motion.get_joint_angles()
-                step = plan_step(
-                    planner,
-                    self._motion,
-                    index,
-                    sent_time,
-                    starting_angles,
-                    hoop_turn=self._hoop_turn,
-                    can_flip=can_flip,
-                    collision_scene=self._collision_scene,
+                sent_time = preparation_time + (
+                    AUTO_GUARD_PREPARE_LEAD if self._auto_sync
+                    else GUARD_PREPARE_LEAD
                 )
+                starting_angles = self._motion.get_joint_angles()
+                # First try the usual IK candidate. An explicit sampled
+                # collision check rejects it before trying the expensive
+                # collision-aware IK alternatives; the command boundary
+                # independently validates the selected candidate again.
+                step = plan_step(
+                    planner, self._motion, index, sent_time,
+                    starting_angles, hoop_turn=self._hoop_turn,
+                    can_flip=can_flip, lead_time_bias=self._lead_time_bias,
+                )
+                candidate = collision_planning.check_candidate_transition(
+                    starting_angles, step.joint_angles,
+                    collision_planning.CollisionInterval(
+                        self._collision_scene, sent_time, step.arrival_time
+                    ),
+                )
+                if candidate.collision is not None:
+                    step = plan_step(
+                        planner, self._motion, index, sent_time,
+                        starting_angles, hoop_turn=self._hoop_turn,
+                        can_flip=can_flip,
+                        collision_scene=self._collision_scene,
+                        lead_time_bias=self._lead_time_bias,
+                    )
                 # The command is reserved in the future. If planning uses
                 # its full budget, start again with a fresh plate prediction;
                 # never send a target aimed at an expired timestamp.
@@ -673,6 +837,22 @@ class PuzzleMode:
         self._hoop_turn = step.hoop_turn
         while self._motion.is_in_motion():
             self._clock.sleep(MOTION_POLL_PERIOD)
+        actual_time = self._clock.now() - sent_time
+        expected_time = step.arrival_time - sent_time
+        if self._auto_sync and self._collision_scene is not None:
+            residual = actual_time - expected_time
+            self._lead_time_bias = max(
+                -MAX_TIMING_BIAS,
+                min(
+                    MAX_TIMING_BIAS,
+                    self._lead_time_bias + TIMING_ADAPTATION_GAIN * residual,
+                ),
+            )
+            logger.info(
+                "Move timing: predicted %.3f s, actual %.3f s, "
+                "residual %+.3f s, new bias %+.3f s.",
+                expected_time, actual_time, residual, self._lead_time_bias,
+            )
         logger.info(
             "Step to path point %d: expected %.3f s, took %.3f s, %s, joints"
             " %s deg.",

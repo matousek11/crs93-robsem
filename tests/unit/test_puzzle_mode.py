@@ -862,3 +862,35 @@ def test_rod_d_arrival_after_the_start_returns_home_without_going_down():
     assert "after the start, returning home" in run.reporter.warnings[0]
     assert len(run.motion.moves) == 1
     assert run.robot.home_count == 1
+
+
+def test_mode_c_runs_without_manual_enter():
+    """The moving rod synchronizes and runs without a second key press."""
+    run = run_puzzle_without_enter_c()
+    assert min(run.motion.heights()) == pytest.approx(BOTTOM_HEIGHT)
+    assert run.robot.home_count == 1
+    assert any("Automatic synchronization" in msg for msg in run.reporter.infos)
+    assert any("Start verified" in msg for msg in run.reporter.infos)
+
+
+def run_puzzle_without_enter_c():
+    return Run().run(Puzzle.C)
+
+
+def test_mode_c_never_enters_rod_when_real_hoop_cannot_track():
+    class MisalignedMotion(FakeMotion):
+        def get_hoop_pose(self):
+            pose = super().get_hoop_pose()
+            pose[0, 3] += 0.08
+            return pose
+
+    run = Run(motion_class=MisalignedMotion).run(Puzzle.C)
+    assert min(run.motion.heights()) == pytest.approx(SYNC_HEIGHT)
+    assert run.robot.home_count == 0
+    assert any("timed out" in msg for msg in run.reporter.warnings)
+
+
+def test_mode_c_refuses_automatic_entry_when_plate_is_not_visible():
+    run = Run(plate_hidden_after=12.0).run(Puzzle.C)
+    assert min(run.motion.heights()) == pytest.approx(SYNC_HEIGHT)
+    assert any("timed out" in msg for msg in run.reporter.warnings)

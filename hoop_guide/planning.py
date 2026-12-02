@@ -506,6 +506,10 @@ class RodPlanner:
         self._points = PlatePoints3D(np.vstack([sync_point, points]))
         self._tangents = PlateDirections3D(np.vstack([tangents[0], tangents]))
 
+    def update_table_motion(self, table_motion: TableMotion) -> None:
+        """Update phase estimate for future path points, not during a move."""
+        self._table_motion = table_motion
+
     @property
     def point_count(self) -> int:
         """Number of path points, the synchronization point included."""
@@ -664,6 +668,7 @@ def plan_step(  # noqa: PLR0913
     hoop_turn: HoopTurn,
     can_flip: bool = False,
     collision_scene: CollisionScene | None = None,
+    lead_time_bias: float = 0.0,
 ) -> StepPlan:
     """Plans a step to a path point, sent now and aimed at the arrival.
 
@@ -703,7 +708,9 @@ def plan_step(  # noqa: PLR0913
         move_time = control.get_move_time(
             joint_angles, target_angles, kinematics.joint_speeds
         )
-        next_arrival_time = sent_time + control.get_lead_time(move_time)
+        next_arrival_time = (
+            sent_time + control.get_lead_time(move_time) + lead_time_bias
+        )
         if abs(next_arrival_time - arrival_time) < ARRIVAL_TOLERANCE:
             break
         arrival_time = next_arrival_time
@@ -720,7 +727,9 @@ def plan_step(  # noqa: PLR0913
             move_time = control.get_move_time(
                 joint_angles, target_angles, kinematics.joint_speeds
             )
-            next_arrival_time = sent_time + control.get_lead_time(move_time)
+            next_arrival_time = (
+            sent_time + control.get_lead_time(move_time) + lead_time_bias
+        )
             if abs(next_arrival_time - arrival_time) < ARRIVAL_TOLERANCE:
                 break
             arrival_time = next_arrival_time
