@@ -5,7 +5,6 @@ from ctu_crs import CRS93
 from ctu_crs import CRS97
 from ctu_crs.crs_robot import CRSRobot
 
-from hoop_guide.robot_geometry import joint_centers_and_flange
 from hoop_guide.types import Image
 from hoop_guide.types import JointConfig
 from hoop_guide.types import JointSpeeds
@@ -158,30 +157,6 @@ class Robot:
             pose = pose @ self._crs.dh_to_se3(d, joint_angle + offset, a, alpha)
             points.append(pose[:3, 3].copy())
         return Points3D(np.array(points))
-
-    def get_collision_geometry(
-        self, joint_config: JointConfig
-    ) -> tuple[Points3D, Pose]:
-        """Returns URDF joint origins only if its flange matches ctu_crs FK.
-
-        The supplied Xacro geometry is provisional. Disagreement blocks the
-        collision filter instead of silently checking misplaced arm bodies.
-        """
-        centers, flange_pose = joint_centers_and_flange(joint_config)
-        library_flange = np.asarray(self._crs.fk(joint_config), dtype=np.float64)
-        position_error = float(np.linalg.norm(
-            flange_pose[:3, 3] - library_flange[:3, 3]
-        ))
-        rotation_error = float(np.linalg.norm(
-            flange_pose[:3, :3] - library_flange[:3, :3]
-        ))
-        if position_error > 0.002 or rotation_error > 0.02:
-            raise ValueError(
-                "URDF collision geometry disagrees with ctu_crs FK "
-                f"(position {position_error:.4f} m, "
-                f"orientation difference {rotation_error:.4f})."
-            )
-        return centers, Pose(library_flange)
 
     def get_fk_pos(self) -> Pose:
         """Returns the flange pose computed from the measured joint angles.

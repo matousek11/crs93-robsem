@@ -12,7 +12,6 @@ from hoop_guide.keyboard import Key
 from hoop_guide.planning import HoopTurn
 from hoop_guide.planning import Kinematics
 from hoop_guide.planning import NoJointConfigError
-from hoop_guide.planning import Planning
 from hoop_guide.planning import RodPlanner
 from hoop_guide.planning import plan_step
 from hoop_guide.plate import PLATE_HEIGHT
@@ -74,8 +73,6 @@ ROD_VELOCITY_TIME = 0.1
 
 _SYNC_INDEX = 0
 _MILLIMETERS_PER_METER = 1000.0
-MAX_STALE_PLAN_RETRIES = 1
-"""One fresh prediction is allowed when a step plan has already expired."""
 
 
 class PuzzleMotion(Kinematics, Protocol):
@@ -390,12 +387,6 @@ class PuzzleMode:
                 waiting_start = self._find_waiting_start(planner)
             self._clock.sleep(KEY_POLL_PERIOD)
         try:
-            if isinstance(self._motion, Planning):
-                self._motion.set_collision_world(
-                    planner.collision_world_at(
-                        waiting_start.schedule.start_time, self._clock.now()
-                    )
-                )
             self._motion.move_to_ik(waiting_start.hoop_pose)
         except NoJointConfigError as error:
             self._warn(f"Waiting pose is out of reach: {error}")
@@ -558,42 +549,18 @@ class PuzzleMode:
                 is sent.
             ValueError: The planner cannot give a pose for the point.
         """
-        for attempt in range(MAX_STALE_PLAN_RETRIES + 1):
-            sent_time = self._clock.now()
-            step = plan_step(
-                planner,
-                self._motion,
-                index,
-                sent_time,
-                self._motion.get_joint_angles(),
-                hoop_turn=self._hoop_turn,
-                can_flip=can_flip,
-            )
-            command_time = self._clock.now()
-            remaining_time = step.arrival_time - command_time
-            if math.isfinite(remaining_time) and remaining_time > 0.0:
-                break
-            logger.warning(
-                "Path point %d: predicted arrival expired by %.3f s "
-                "after planning (attempt %d/%d).",
-                index,
-                -remaining_time,
-                attempt + 1,
-                MAX_STALE_PLAN_RETRIES + 1,
-            )
-        else:
-            raise NoJointConfigError(
-                f"Path point {index}: stale arrival prediction after "
-                f"{MAX_STALE_PLAN_RETRIES + 1} planning attempts. "
-                "No robot command was sent."
-            )
-
-        if isinstance(self._motion, Planning):
-            self._motion.set_collision_world(
-                planner.collision_world_at(step.arrival_time, command_time)
-            )
-        self._motion.move_to_ik(step.hoop_pose)
+        sent_time = self._clock.now()
+        step = plan_step(
+            planner,
+            self._motion,
+            index,
+            sent_time,
+            self._motion.get_joint_angles(),
+            hoop_turn=self._hoop_turn,
+            can_flip=can_flip,
+        )
         self._hoop_turn = step.hoop_turn
+        self._motion.move_to_ik(step.hoop_pose)
         while self._motion.is_in_motion():
             self._clock.sleep(MOTION_POLL_PERIOD)
         logger.info(
