@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from hoop_guide import control
+from hoop_guide.guard_timing import GUARD_PREPARE_LEAD
 from hoop_guide.collision import is_clear_of_rod
 from hoop_guide.planning import HoopTurn
 from hoop_guide.planning import Kinematics
@@ -211,9 +212,15 @@ def find_run_schedule(  # noqa: PLR0913
         if start_time < earliest_start:
             continue
         candidate_start_angles = JointConfig(np.asarray(joint_angles).copy())
-        schedule = _simulate_run(
-            planner, kinematics, joint_angles, hoop_turn, start_time
-        )
+        if collision_scene is None:
+            schedule = _simulate_run(
+                planner, kinematics, joint_angles, hoop_turn, start_time
+            )
+        else:
+            schedule = _simulate_run(
+                planner, kinematics, joint_angles, hoop_turn, start_time,
+                guarded=True,
+            )
         if schedule is not None:
             schedules.append(schedule)
             start_angles_at_each_time[id(schedule)] = candidate_start_angles
@@ -245,6 +252,7 @@ def find_waiting_run_schedules(
     hoop_turn: HoopTurn,
     *,
     now: float,
+    collision_scene: "CollisionScene | None" = None,
 ) -> tuple[WaitingStart, ...]:
     """Returns the runs that go through with the hoop waiting standing.
 
@@ -289,7 +297,7 @@ def find_waiting_run_schedules(
             control.get_move_time(
                 joint_angles, waiting_angles, kinematics.joint_speeds
             )
-        )
+        ) + (GUARD_PREPARE_LEAD if collision_scene is not None else 0.0)
         if now + lead_time + WAIT_MARGIN > start_time:
             continue
         waiting_pose = planner.get_hoop_pose(
@@ -299,9 +307,15 @@ def find_waiting_run_schedules(
             planner, waiting_pose, now + lead_time, start_time
         ):
             continue
-        schedule = _simulate_run(
-            planner, kinematics, waiting_angles, waiting_turn, start_time
-        )
+        if collision_scene is None:
+            schedule = _simulate_run(
+                planner, kinematics, waiting_angles, waiting_turn, start_time
+            )
+        else:
+            schedule = _simulate_run(
+                planner, kinematics, waiting_angles, waiting_turn, start_time,
+                guarded=True,
+            )
         if schedule is not None:
             waiting_starts.append(
                 WaitingStart(
@@ -353,9 +367,16 @@ def choose_waiting_start(
             assert chosen is not None
             waiting = next(item for item in in_time if item.schedule is chosen)
             arrival = sent_time + waiting.lead_time
-            movement = check_candidate_transition(
-                starting_angles, waiting.joint_angles,
-                CollisionInterval(collision_scene, sent_time, arrival),
+            preparation_end = sent_time + GUARD_PREPARE_LEAD
+            preparation = check_candidate_transition(
+                starting_angles, starting_angles,
+                CollisionInterval(collision_scene, sent_time, preparation_end),
+            )
+            movement = (
+                check_candidate_transition(
+                    starting_angles, waiting.joint_angles,
+                    CollisionInterval(collision_scene, preparation_end, arrival),
+                ) if preparation.collision is None else preparation
             )
             stationary = None
             if movement.collision is None and arrival < chosen.start_time:
@@ -429,6 +450,8 @@ def _simulate_run(
     joint_angles: JointConfig,
     hoop_turn: HoopTurn,
     start_time: float,
+    *,
+    guarded: bool = False,
 ) -> RunSchedule | None:
     """Simulates the run from start_time, None when a step does not go."""
     last_index = planner.point_count - 1
@@ -439,7 +462,8 @@ def _simulate_run(
     def simulate(phase: RunPhase, index: int) -> None:
         nonlocal time, angles, turn, margin
         step, step_margin = _simulate_step(
-            planner, kinematics, phase, index, time, angles, turn
+            planner, kinematics, phase, index, time, angles, turn,
+            guarded=guarded,
         )
         steps.append(step)
         margin = min(margin, step_margin)
@@ -467,6 +491,8 @@ def _simulate_step(  # noqa: PLR0913, PLR0917
     sent_time: float,
     joint_angles: JointConfig,
     hoop_turn: HoopTurn,
+    *,
+    guarded: bool = False,
 ) -> tuple[SimulatedStep, float]:
     """Simulates PuzzleMode._step.
 
@@ -478,6 +504,11 @@ def _simulate_step(  # noqa: PLR0913, PLR0917
         NoJointConfigError: The point is not reachable around the arrival.
         ValueError: The planner cannot give a pose for the point.
     """
+    # In guarded mode actual dispatch is reserved for after preparation.
+    # The simulation stores the command time (not preparation time), so
+    # collision_schedule checks the intervening stationary wait separately.
+    if guarded:
+        sent_time += GUARD_PREPARE_LEAD
     step = plan_step(
         planner,
         kinematics,

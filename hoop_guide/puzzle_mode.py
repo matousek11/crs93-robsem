@@ -7,9 +7,9 @@ from types import TracebackType
 from typing import Protocol
 from typing import Self
 
-from hoop_guide import control
 from hoop_guide import collision_planning
 from hoop_guide.collision_planning import CollisionScene
+from hoop_guide.guard_timing import GUARD_PREPARE_LEAD
 from hoop_guide.estimation import TableMotion
 from hoop_guide.keyboard import Key
 from hoop_guide.planning import HoopTurn
@@ -417,14 +417,17 @@ class PuzzleMode:
                 )
                 if guarded_move is None:
                     raise NoJointConfigError("Collision-guard motion API missing.")
-                sent_time = self._clock.now()
+                prepare_time = self._clock.now()
+                send_time = prepare_time + GUARD_PREPARE_LEAD
                 guarded_move(
                     waiting_start.hoop_pose,
                     waiting_start.joint_angles,
                     self._motion.get_joint_angles(),
                     self._collision_scene,
-                    start_time=sent_time,
-                    arrival_time=sent_time + waiting_start.lead_time,
+                    start_time=send_time,
+                    arrival_time=prepare_time + waiting_start.lead_time,
+                    hold_until=waiting_start.schedule.start_time,
+                    preparation_start_time=prepare_time,
                 )
         except NoJointConfigError as error:
             self._warn(f"Waiting pose is out of reach: {error}")
@@ -464,6 +467,7 @@ class PuzzleMode:
             self._motion.get_joint_angles(),
             self._hoop_turn,
             now=search_start,
+            collision_scene=self._collision_scene,
         )
         search_time = self._clock.now() - search_start
         if not waiting_starts:
@@ -615,7 +619,8 @@ class PuzzleMode:
             if guarded_move is None:
                 raise NoJointConfigError("Collision-guard motion API missing.")
             for attempt in range(2):
-                sent_time = self._clock.now()
+                preparation_time = self._clock.now()
+                sent_time = preparation_time + GUARD_PREPARE_LEAD
                 starting_angles = self._motion.get_joint_angles()
                 step = plan_step(
                     planner,
@@ -627,33 +632,43 @@ class PuzzleMode:
                     can_flip=can_flip,
                     collision_scene=self._collision_scene,
                 )
-                now = self._clock.now()
-                minimum_remaining = (
-                    control.MOVE_TIME_FACTOR * control.get_move_time(
-                        starting_angles, step.joint_angles,
-                        self._motion.joint_speeds,
-                    ) + 0.05
-                )
-                if step.arrival_time - now < minimum_remaining:
+                # The command is reserved in the future. If planning uses
+                # its full budget, start again with a fresh plate prediction;
+                # never send a target aimed at an expired timestamp.
+                if self._clock.now() >= sent_time:
                     logger.warning(
-                        "Path point %d: collision planning too slow "
+                        "Path point %d: reserved preparation window expired "
                         "(attempt %d/2); no command sent.",
                         index, attempt + 1,
                     )
                     continue
-                guarded_move(
-                    step.hoop_pose,
-                    step.joint_angles,
-                    starting_angles,
-                    self._collision_scene,
-                    start_time=now,
-                    arrival_time=step.arrival_time,
-                )
+                try:
+                    guarded_move(
+                        step.hoop_pose,
+                        step.joint_angles,
+                        starting_angles,
+                        self._collision_scene,
+                        start_time=sent_time,
+                        arrival_time=step.arrival_time,
+                        preparation_start_time=preparation_time,
+                    )
+                except NoJointConfigError as error:
+                    # Only a consumed reservation may be retried. Geometry,
+                    # IK, and robot-state failures are terminal, fail closed.
+                    if "too long" not in str(error) and (
+                        "command time expired" not in str(error)
+                    ):
+                        raise
+                    logger.warning(
+                        "Path point %d: %s (attempt %d/2); no command sent.",
+                        index, error, attempt + 1,
+                    )
+                    continue
                 break
             else:
                 raise NoJointConfigError(
                     f"Path point {index}: collision planning exceeded "
-                    "the arrival time twice. No command sent."
+                    "the reserved command time twice. No command sent."
                 )
         self._hoop_turn = step.hoop_turn
         while self._motion.is_in_motion():

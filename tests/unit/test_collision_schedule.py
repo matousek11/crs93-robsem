@@ -92,7 +92,7 @@ def test_schedule_search_tries_next_start_if_best_is_in_collision(monkeypatch):
     def fake_turn(planner, robot, index, at_time, q, **kwargs):
         return HoopTurn(), q
 
-    def fake_run(planner, robot, q, turn, start_time):
+    def fake_run(planner, robot, q, turn, start_time, **kwargs):
         return RunSchedule(start_time, 0.5, (
             SimulatedStep(RunPhase.DOWN, 1, start_time, start_time + 0.5,
                           turn, q),
@@ -121,3 +121,37 @@ def test_schedule_search_tries_next_start_if_best_is_in_collision(monkeypatch):
     assert selected is not None
     assert selected.start_time == pytest.approx(0.5)
     assert observed == [0.0, 0.5]
+
+
+def test_guarded_simulation_reserves_time_and_collision_checks_wait(monkeypatch):
+    from hoop_guide import run_schedule
+    from hoop_guide.guard_timing import GUARD_PREPARE_LEAD
+    from hoop_guide.planning import StepPlan
+
+    class Planner:
+        def get_hoop_pose(self, *args):
+            return np.eye(4)
+
+    class Kinematics:
+        @property
+        def joint_limits(self):
+            return JointConfig(-10 * np.ones(6)), JointConfig(10 * np.ones(6))
+
+        def choose_joint_config(self, pose, q):
+            return q
+
+    sent = []
+    angles = JointConfig(np.array([0, 0, 0, 0, 0.5, 0]))
+
+    def fake_plan(planner, robot, index, at_time, q, **kwargs):
+        sent.append(at_time)
+        return StepPlan(at_time + 1.0, HoopTurn(), np.eye(4), angles)
+
+    monkeypatch.setattr(run_schedule, "plan_step", fake_plan)
+    step, _ = run_schedule._simulate_step(
+        Planner(), Kinematics(), RunPhase.DOWN, 1, 10.0, angles,
+        HoopTurn(), guarded=True,
+    )
+    assert sent == [pytest.approx(10.0 + GUARD_PREPARE_LEAD)]
+    assert step.sent_time == pytest.approx(10.0 + GUARD_PREPARE_LEAD)
+    assert step.arrival_time == pytest.approx(11.0 + GUARD_PREPARE_LEAD)

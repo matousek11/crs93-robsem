@@ -232,6 +232,8 @@ class Planning:
         *,
         start_time: float,
         arrival_time: float,
+        hold_until: float | None = None,
+        preparation_start_time: float | None = None,
     ) -> None:
         """Command only the IK branch just validated against moving obstacles.
 
@@ -240,6 +242,8 @@ class Planning:
         """
         import time  # Used only at the physical command boundary.
 
+        from hoop_guide.collision_planning import CollisionInterval
+        from hoop_guide.guard_timing import GUARD_SEND_LATE_TOLERANCE
         from hoop_guide.collision_planning import REAL_COLLISION_MODEL_VERIFIED
 
         if not REAL_COLLISION_MODEL_VERIFIED:
@@ -278,6 +282,32 @@ class Planning:
             raise NoJointConfigError(
                 "Selected IK branch no longer matches the requested pose."
             )
+        # The target was computed for a reserved *future* command time. Check
+        # the stationary wait as well as the actual move: the plate rotates
+        # even while the robot waits for IK and collision checking.
+        now = time.monotonic()
+        if now > start_time + GUARD_SEND_LATE_TOLERANCE:
+            raise NoJointConfigError(
+                "Collision validation took too long for reserved command time."
+            )
+        if arrival_time < start_time:
+            raise NoJointConfigError("Collision command interval is reversed.")
+        if hold_until is not None and hold_until < arrival_time:
+            raise NoJointConfigError("Waiting target would arrive after start.")
+        waiting_since = (now if preparation_start_time is None
+                         else preparation_start_time)
+        if waiting_since > now or waiting_since > start_time:
+            raise NoJointConfigError("Invalid collision preparation interval.")
+        if start_time > waiting_since:
+            waiting = check_candidate_transition(
+                current_angles, current_angles,
+                CollisionInterval(scene, waiting_since, start_time),
+            )
+            if waiting.collision is not None:
+                raise NoJointConfigError(
+                    "Command blocked while waiting to send: "
+                    f"{waiting.collision.body} vs {waiting.collision.obstacle}."
+                )
         result = check_candidate_transition(
             current_angles, target_angles,
             CollisionInterval(scene, start_time, arrival_time),
@@ -288,14 +318,36 @@ class Planning:
                 f"Command blocked: {hit.body} vs {hit.obstacle} "
                 f"at path {100 * (result.fraction or 0):.1f}%."
             )
-        move_time = control.get_move_time(
-            current_angles, target_angles, self.robot.joint_speeds
-        )
-        # The already spent planning time cannot contribute to physical motion.
-        minimum_remaining = control.MOVE_TIME_FACTOR * move_time + 0.05
-        if arrival_time - time.monotonic() < minimum_remaining:
+        if hold_until is not None and hold_until > arrival_time:
+            stationary = check_candidate_transition(
+                target_angles, target_angles,
+                CollisionInterval(scene, arrival_time, hold_until),
+            )
+            if stationary.collision is not None:
+                raise NoJointConfigError(
+                    "Command blocked during planned waiting: "
+                    f"{stationary.collision.body} vs "
+                    f"{stationary.collision.obstacle}."
+                )
+        # Never try to catch up with a plate pose that was checked for an
+        # expired departure. Waiting for the reserved timestamp avoids the
+        # original timing paradox (old arrival minus expensive IK runtime).
+        if time.monotonic() > start_time + GUARD_SEND_LATE_TOLERANCE:
             raise NoJointConfigError(
-                "Collision validation took too long for predicted arrival."
+                "Collision validation took too long for reserved command time."
+            )
+        while True:
+            remaining = start_time - time.monotonic()
+            if remaining <= 0.0:
+                break
+            time.sleep(min(remaining, 0.01))
+        if time.monotonic() > start_time + GUARD_SEND_LATE_TOLERANCE:
+            raise NoJointConfigError("Reserved command time expired.")
+        # Detect a new joint state during the (possibly long) reservation.
+        current_at_command = self.robot.get_joint_angles()
+        if float(np.max(np.abs(current_at_command - current_angles))) > 0.02:
+            raise NoJointConfigError(
+                "Joint configuration changed during collision validation."
             )
         self.robot.set_joint_angles(target_angles)
 
