@@ -99,6 +99,7 @@ def main() -> int:
                 TerminalKeyReader(),
                 ui,
                 homography=homography,
+                collision_guard=config.should_guard_collisions,
             ),
             extra_actions=extra_actions,
         ).run()

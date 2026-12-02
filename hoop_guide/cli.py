@@ -28,6 +28,7 @@ class Config:
     robot: str
     should_home: bool
     should_show_view: bool
+    should_guard_collisions: bool = False
 
 
 def parse_args(argv: Sequence[str] | None = None) -> Config:
@@ -67,10 +68,20 @@ def parse_args(argv: Sequence[str] | None = None) -> Config:
         action="store_false",
         help="do not show the camera window",
     )
+    parser.add_argument(
+        "--collision-guard",
+        dest="should_guard_collisions",
+        action="store_true",
+        help=(
+            "require verified robot-vs-plate-and-rod sampled collision "
+            "checks for puzzle moves; unavailable until lab validation"
+        ),
+    )
     args = parser.parse_args(argv)
     return Config(
         is_real=args.is_real,
         robot=args.robot,
         should_home=args.should_home,
         should_show_view=args.should_show_view,
+        should_guard_collisions=args.should_guard_collisions,
     )

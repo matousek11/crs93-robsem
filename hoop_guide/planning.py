@@ -223,6 +223,82 @@ class Planning:
         # 5. move robot to new configurations
         self.robot.set_joint_angles(picked_config)
 
+    def move_to_checked_configuration(
+        self,
+        hoop_pose: Pose,
+        target_angles: JointConfig,
+        expected_start_angles: JointConfig,
+        scene: CollisionScene,
+        *,
+        start_time: float,
+        arrival_time: float,
+    ) -> None:
+        """Command only the IK branch just validated against moving obstacles.
+
+        The real controller trajectory still needs independent validation.
+        No command is sent if the estimated arrival has become too near.
+        """
+        import time  # Used only at the physical command boundary.
+
+        from hoop_guide.collision_planning import REAL_COLLISION_MODEL_VERIFIED
+
+        if not REAL_COLLISION_MODEL_VERIFIED:
+            raise NoJointConfigError(
+                "Physical robot collision model is not lab-verified."
+            )
+        current_angles = self.robot.get_joint_angles()
+        from hoop_guide.robot_geometry import joint_centers_and_flange
+
+        _, expected_flange = joint_centers_and_flange(current_angles)
+        reported_flange = self.robot.get_fk_pos()
+        position_error = float(np.linalg.norm(
+            expected_flange[:3, 3] - reported_flange[:3, 3]
+        ))
+        rotation_error = float(np.linalg.norm(
+            expected_flange[:3, :3] - reported_flange[:3, :3]
+        ))
+        if position_error > 0.002 or rotation_error > 0.025:
+            raise NoJointConfigError(
+                "URDF collision geometry disagrees with robot flange FK "
+                f"(position {position_error * 1000:.1f} mm)."
+            )
+        if float(np.max(np.abs(current_angles - expected_start_angles))) > 0.02:
+            raise NoJointConfigError(
+                "Joint configuration changed after path planning."
+            )
+        if not self.robot.is_in_limits(target_angles):
+            raise NoJointConfigError("Selected IK branch is outside joint limits.")
+        if not self.collision_check.is_free(target_angles, hoop_pose):
+            raise NoJointConfigError("Original workspace clearance rejected move.")
+        flange_pose = self.hoop_mount.to_flange_pose(hoop_pose)
+        if not any(
+            np.allclose(target_angles, option, atol=1e-3, rtol=0.0)
+            for option in self.robot.get_ik_options(flange_pose)
+        ):
+            raise NoJointConfigError(
+                "Selected IK branch no longer matches the requested pose."
+            )
+        result = check_candidate_transition(
+            current_angles, target_angles,
+            CollisionInterval(scene, start_time, arrival_time),
+        )
+        if result.collision is not None:
+            hit = result.collision
+            raise NoJointConfigError(
+                f"Command blocked: {hit.body} vs {hit.obstacle} "
+                f"at path {100 * (result.fraction or 0):.1f}%."
+            )
+        move_time = control.get_move_time(
+            current_angles, target_angles, self.robot.joint_speeds
+        )
+        # The already spent planning time cannot contribute to physical motion.
+        minimum_remaining = control.MOVE_TIME_FACTOR * move_time + 0.05
+        if arrival_time - time.monotonic() < minimum_remaining:
+            raise NoJointConfigError(
+                "Collision validation took too long for predicted arrival."
+            )
+        self.robot.set_joint_angles(target_angles)
+
     @property
     def joint_speeds(self) -> JointSpeeds:
         """Speeds of the joints in a move [rad/s]."""
@@ -267,6 +343,9 @@ class Planning:
         safe_configs: list[JointConfig] = []
         rejected: list[str] = []
 
+        # Keep the original ranking, but do expensive path checks in that
+        # order. A farther IK option cannot win once a nearer clear one exists.
+        valid: list[tuple[int, JointConfig]] = []
         for index, config in enumerate(candidates, start=1):
             if not self.robot.is_in_limits(config):
                 rejected.append("joint limits")
@@ -274,7 +353,16 @@ class Planning:
             if not self.collision_check.is_free(config, hoop_pose):
                 rejected.append("original workspace clearance")
                 continue
-            if interval is not None:
+            valid.append((index, config))
+        if interval is None:
+            safe_configs = [config for _, config in valid]
+        else:
+            for index, config in sorted(
+                valid,
+                key=lambda option: float(np.mean(
+                    np.abs(option[1] - joint_angles)
+                )),
+            ):
                 result = check_candidate_transition(
                     joint_angles, config, interval
                 )
@@ -296,7 +384,9 @@ class Planning:
                     "IK candidate %d clear in samples: %d samples, %.1f ms",
                     index, result.samples_checked, result.duration_ms,
                 )
-            safe_configs.append(config)
+                # Identical nearest-option result as checking all candidates,
+                # without evaluating expensive farther options.
+                return config
 
         if not safe_configs:
             if interval is not None:

@@ -15,6 +15,8 @@ error of the prediction or of the step times.
 import dataclasses
 import enum
 import math
+import logging
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -30,6 +32,11 @@ from hoop_guide.planning import get_wrist_margin
 from hoop_guide.planning import plan_step
 from hoop_guide.types import JointConfig
 from hoop_guide.types import Pose
+
+if TYPE_CHECKING:
+    from hoop_guide.collision_planning import CollisionScene
+
+_LOGGER = logging.getLogger(__name__)
 
 BOTTOM_WAIT = 1.0
 """How long the hoop follows the last path point before going back [s]."""
@@ -151,6 +158,7 @@ def find_run_schedule(  # noqa: PLR0913
     *,
     now: float,
     earliest_start: float,
+    collision_scene: "CollisionScene | None" = None,
 ) -> RunSchedule | None:
     """Returns the run down the rod with the most joint margin.
 
@@ -182,6 +190,9 @@ def find_run_schedule(  # noqa: PLR0913
     Returns:
         The chosen run, None when no start goes through.
     """
+    # Keep the original schedule search and timing unchanged. When requested,
+    # only validate the already planned trajectories, in preferred order.
+    start_angles_at_each_time: dict[int, JointConfig] = {}
     schedules: list[RunSchedule] = []
     for search_index in range(round(SEARCH_WINDOW / SEARCH_STEP) + 1):
         start_time = now + search_index * SEARCH_STEP
@@ -199,12 +210,32 @@ def find_run_schedule(  # noqa: PLR0913
             break
         if start_time < earliest_start:
             continue
+        candidate_start_angles = JointConfig(np.asarray(joint_angles).copy())
         schedule = _simulate_run(
             planner, kinematics, joint_angles, hoop_turn, start_time
         )
         if schedule is not None:
             schedules.append(schedule)
-    return _choose_schedule(schedules)
+            start_angles_at_each_time[id(schedule)] = candidate_start_angles
+    if collision_scene is None:
+        return _choose_schedule(schedules)
+    from hoop_guide.collision_schedule import first_schedule_collision
+
+    while schedules:
+        chosen = _choose_schedule(schedules)
+        assert chosen is not None
+        collision = first_schedule_collision(
+            chosen, start_angles_at_each_time[id(chosen)], collision_scene
+        )
+        if collision is None:
+            return chosen
+        _LOGGER.info(
+            "Schedule starting at %.3f rejected: %s index %d, %s",
+            chosen.start_time, collision.phase, collision.path_index,
+            collision.message,
+        )
+        schedules.remove(chosen)
+    return None
 
 
 def find_waiting_run_schedules(
@@ -285,7 +316,10 @@ def find_waiting_run_schedules(
 
 
 def choose_waiting_start(
-    waiting_starts: tuple[WaitingStart, ...], sent_time: float
+    waiting_starts: tuple[WaitingStart, ...], sent_time: float,
+    *,
+    collision_scene: "CollisionScene | None" = None,
+    starting_angles: JointConfig | None = None,
 ) -> WaitingStart | None:
     """Returns the run to take when the move to it is sent at sent_time.
 
@@ -307,6 +341,43 @@ def choose_waiting_start(
         if sent_time + waiting_start.lead_time + WAIT_MARGIN
         <= waiting_start.schedule.start_time
     ]
+    if collision_scene is not None:
+        if starting_angles is None:
+            raise ValueError("Missing starting angles for waiting collision check.")
+        from hoop_guide.collision_planning import CollisionInterval
+        from hoop_guide.collision_planning import check_candidate_transition
+        from hoop_guide.collision_schedule import first_schedule_collision
+
+        while in_time:
+            chosen = _choose_schedule([item.schedule for item in in_time])
+            assert chosen is not None
+            waiting = next(item for item in in_time if item.schedule is chosen)
+            arrival = sent_time + waiting.lead_time
+            movement = check_candidate_transition(
+                starting_angles, waiting.joint_angles,
+                CollisionInterval(collision_scene, sent_time, arrival),
+            )
+            stationary = None
+            if movement.collision is None and arrival < chosen.start_time:
+                stationary = check_candidate_transition(
+                    waiting.joint_angles, waiting.joint_angles,
+                    CollisionInterval(collision_scene, arrival, chosen.start_time),
+                )
+            collision = first_schedule_collision(
+                chosen, waiting.joint_angles, collision_scene
+            ) if movement.collision is None and (
+                stationary is None or stationary.collision is None
+            ) else None
+            if (movement.collision is None and
+                    (stationary is None or stationary.collision is None) and
+                    collision is None):
+                return waiting
+            _LOGGER.info(
+                "Waiting start %.3f rejected by sampled robot collision check",
+                chosen.start_time,
+            )
+            in_time.remove(waiting)
+        return None
     chosen = _choose_schedule(
         [waiting_start.schedule for waiting_start in in_time]
     )

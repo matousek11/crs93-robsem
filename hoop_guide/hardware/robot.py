@@ -198,6 +198,20 @@ class Robot:
         finally:
             self._crs.close()
 
+    def shutdown_without_home(self) -> None:
+        """Close without an unchecked home move (guarded puzzle runs).
+
+        The operator must independently ensure the robot can remain still
+        without the rotating rod contacting the hoop.
+        """
+        if not self._is_real:
+            return
+        try:
+            if self._is_initialized:
+                self._crs.wait_for_motion_stop()
+        finally:
+            self._crs.close()
+
     def _require_real(self) -> None:
         """Checks whether current instance uses real robot."""
         if not self._is_real:

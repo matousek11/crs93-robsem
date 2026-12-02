@@ -121,3 +121,36 @@ The table shows the target and the current position of the hoop center in the ro
 | Ctrl+C | Stops the motion, waits until the robot stands still, then `soft_home()` and `close()`. Further Ctrl+C during this is ignored. Works anytime. | The robot always ends in a known state and the connection is closed, as the station manual requires. |
 
 The software stop does not replace the Emergency Stop button. If the robot behaves unexpectedly, press it.
+
+## Robot collision integration (experimental)
+
+The diagnostic modules `collision_geometry.py`, `collision_transition.py` and
+`collision_ik_diagnostics.py` work offline and never send robot commands.
+For example:
+
+```sh
+uv run python -m hoop_guide.collision_ik_diagnostics --puzzle all --max-steps 3
+uv run python -m hoop_guide.collision_ik_diagnostics --puzzle C --max-steps 3 --plate-omega-deg-s 15
+```
+
+The planner can now reject sampled transitions from a completed virtual run
+schedule, including stationary waits with the plate rotating. For guarded
+moves, it chooses an IK branch by proximity, checks that branch against the
+moving plate/rod, revalidates the start configuration, and commands the **same
+joint configuration** only when there is time left for the motion. The
+controller's measured lead-time model is unchanged.
+
+`--collision-guard` opts into this additional puzzle-mode path, but it is
+**locked** while `REAL_COLLISION_MODEL_VERIFIED = False` in
+`collision_planning.py`. A guarded puzzle run is refused without commanding
+movement. The flag must not be changed merely to test the code: the real
+link envelopes, URDF frame agreement, full controller interpolation, rotating
+plate prediction and emergency response need independent lab verification.
+The normal app **without** `--collision-guard` retains the previous behavior
+and is NOT protected by this new robot-to-rod collision filter. Manual mode,
+startup homing and direct joint moves are not protected by it either.
+
+In guarded mode the software also avoids automatic `soft_home()` on return or
+shutdown, since it is an unchecked move. A stopped robot may still be hit by
+the rotating rod; the operator needs the station's independent emergency stop.
+These sampled checks are not a certified safety function.

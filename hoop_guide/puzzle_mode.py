@@ -7,6 +7,9 @@ from types import TracebackType
 from typing import Protocol
 from typing import Self
 
+from hoop_guide import control
+from hoop_guide import collision_planning
+from hoop_guide.collision_planning import CollisionScene
 from hoop_guide.estimation import TableMotion
 from hoop_guide.keyboard import Key
 from hoop_guide.planning import HoopTurn
@@ -211,7 +214,10 @@ class PuzzleMode:
         homography: Homography | None,
         plate_height: float | None = PLATE_HEIGHT,
         clock: Clock | None = None,
+        collision_guard: bool = False,
     ) -> None:
+        self._collision_guard = collision_guard
+        self._collision_scene: CollisionScene | None = None
         self._motion = motion
         self._robot = robot
         self._frames = frames
@@ -231,6 +237,12 @@ class PuzzleMode:
         Args:
             puzzle: Puzzle whose rod the hoop goes through.
         """
+        if self._collision_guard and not collision_planning.REAL_COLLISION_MODEL_VERIFIED:
+            self._warn(
+                "Robot collision model is not validated for physical motion; "
+                "puzzle run blocked. Homing/manual moves are not protected."
+            )
+            return
         logger.info("Puzzle %s started.", puzzle.value)
         frames, homography = self._frames, self._homography
         plate_height = self._plate_height
@@ -244,6 +256,10 @@ class PuzzleMode:
             if table_motion is None:
                 return
             self._table_motion = table_motion
+            self._collision_scene = (
+                CollisionScene(table_motion, plate_height, puzzle)
+                if self._collision_guard else None
+            )
             self._planned_sent_times = {}
             planner = RodPlanner(puzzle, table_motion, plate_height)
             is_started = (
@@ -257,8 +273,13 @@ class PuzzleMode:
             reached_index = self._go_down(planner, last_index)
             if not self._go_back_out(planner, reached_index):
                 return
-        self._info("Puzzle done, returning home.")
-        self._robot.soft_home()
+        if self._collision_scene is not None:
+            self._info(
+                "Puzzle done. No automatic home in collision-guard mode."
+            )
+        else:
+            self._info("Puzzle done, returning home.")
+            self._robot.soft_home()
 
     def _missing_requirement(self) -> str:
         """Returns what a run misses, called when something is missing."""
@@ -346,6 +367,7 @@ class PuzzleMode:
             self._hoop_turn,
             now=search_start,
             earliest_start=search_start + start_delay,
+            collision_scene=self._collision_scene,
         )
         search_time = self._clock.now() - search_start
         self._expected_search_time = search_time
@@ -387,7 +409,23 @@ class PuzzleMode:
                 waiting_start = self._find_waiting_start(planner)
             self._clock.sleep(KEY_POLL_PERIOD)
         try:
-            self._motion.move_to_ik(waiting_start.hoop_pose)
+            if self._collision_scene is None:
+                self._motion.move_to_ik(waiting_start.hoop_pose)
+            else:
+                guarded_move = getattr(
+                    self._motion, "move_to_checked_configuration", None
+                )
+                if guarded_move is None:
+                    raise NoJointConfigError("Collision-guard motion API missing.")
+                sent_time = self._clock.now()
+                guarded_move(
+                    waiting_start.hoop_pose,
+                    waiting_start.joint_angles,
+                    self._motion.get_joint_angles(),
+                    self._collision_scene,
+                    start_time=sent_time,
+                    arrival_time=sent_time + waiting_start.lead_time,
+                )
         except NoJointConfigError as error:
             self._warn(f"Waiting pose is out of reach: {error}")
             return False
@@ -401,12 +439,14 @@ class PuzzleMode:
                 f" {self._clock.now() - start_time:.1f} s after the start,"
                 " returning home."
             )
-            self._robot.soft_home()
+            if self._collision_scene is None:
+                self._robot.soft_home()
             return False
         while self._clock.now() < start_time:
             if self._keyboard.poll_key() is Key.STOP:
                 self._info("Stopped, returning home.")
-                self._robot.soft_home()
+                if self._collision_scene is None:
+                    self._robot.soft_home()
                 return False
             self._clock.sleep(KEY_POLL_PERIOD)
         return True
@@ -433,7 +473,14 @@ class PuzzleMode:
                 " c to stop."
             )
             return None
-        waiting_start = choose_waiting_start(waiting_starts, self._clock.now())
+        waiting_start = choose_waiting_start(
+            waiting_starts, self._clock.now(),
+            collision_scene=self._collision_scene,
+            starting_angles=(
+                self._motion.get_joint_angles()
+                if self._collision_scene is not None else None
+            ),
+        )
         if waiting_start is None:
             self._warn(
                 f"The search took {search_time:.1f} s, the hoop would not"
@@ -549,18 +596,66 @@ class PuzzleMode:
                 is sent.
             ValueError: The planner cannot give a pose for the point.
         """
-        sent_time = self._clock.now()
-        step = plan_step(
-            planner,
-            self._motion,
-            index,
-            sent_time,
-            self._motion.get_joint_angles(),
-            hoop_turn=self._hoop_turn,
-            can_flip=can_flip,
-        )
+        if self._collision_scene is None:
+            sent_time = self._clock.now()
+            step = plan_step(
+                planner,
+                self._motion,
+                index,
+                sent_time,
+                self._motion.get_joint_angles(),
+                hoop_turn=self._hoop_turn,
+                can_flip=can_flip,
+            )
+            self._motion.move_to_ik(step.hoop_pose)
+        else:
+            guarded_move = getattr(
+                self._motion, "move_to_checked_configuration", None
+            )
+            if guarded_move is None:
+                raise NoJointConfigError("Collision-guard motion API missing.")
+            for attempt in range(2):
+                sent_time = self._clock.now()
+                starting_angles = self._motion.get_joint_angles()
+                step = plan_step(
+                    planner,
+                    self._motion,
+                    index,
+                    sent_time,
+                    starting_angles,
+                    hoop_turn=self._hoop_turn,
+                    can_flip=can_flip,
+                    collision_scene=self._collision_scene,
+                )
+                now = self._clock.now()
+                minimum_remaining = (
+                    control.MOVE_TIME_FACTOR * control.get_move_time(
+                        starting_angles, step.joint_angles,
+                        self._motion.joint_speeds,
+                    ) + 0.05
+                )
+                if step.arrival_time - now < minimum_remaining:
+                    logger.warning(
+                        "Path point %d: collision planning too slow "
+                        "(attempt %d/2); no command sent.",
+                        index, attempt + 1,
+                    )
+                    continue
+                guarded_move(
+                    step.hoop_pose,
+                    step.joint_angles,
+                    starting_angles,
+                    self._collision_scene,
+                    start_time=now,
+                    arrival_time=step.arrival_time,
+                )
+                break
+            else:
+                raise NoJointConfigError(
+                    f"Path point {index}: collision planning exceeded "
+                    "the arrival time twice. No command sent."
+                )
         self._hoop_turn = step.hoop_turn
-        self._motion.move_to_ik(step.hoop_pose)
         while self._motion.is_in_motion():
             self._clock.sleep(MOTION_POLL_PERIOD)
         logger.info(

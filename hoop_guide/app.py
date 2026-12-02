@@ -153,6 +153,11 @@ class App:
             self._fail(f"{label} failed.")
 
     def _soft_home(self) -> None:
+        if self._config.should_guard_collisions:
+            self._warning(
+                "Unchecked soft home disabled in collision-guard mode."
+            )
+            return
         self._hardware_action("Soft home", self._robot.soft_home)
 
     def _release(self) -> None:
@@ -198,14 +203,33 @@ class App:
             if self._robot.is_real:
                 self._show("Shutting down")
                 try:
-                    with self._ui.busy(
-                        "Returning robot home and closing the connection..."
-                    ):
-                        self._robot.shutdown()
+                    if self._config.should_guard_collisions:
+                        close_without_home = getattr(
+                            self._robot, "shutdown_without_home", None
+                        )
+                        if close_without_home is None:
+                            raise RuntimeError(
+                                "Guarded shutdown is unavailable: "
+                                "automatic homing is prohibited."
+                            )
+                        self._warning(
+                            "Closing without homing. Check robot/rod contact "
+                            "and keep the Emergency Stop available."
+                        )
+                        close_without_home()
+                    else:
+                        with self._ui.busy(
+                            "Returning robot home and closing the connection..."
+                        ):
+                            self._robot.shutdown()
                 except Exception:
                     self._fail("Shutdown failed, check the robot.")
                 else:
-                    self._info("Robot is home, connection closed.")
+                    self._info(
+                        "Connection closed (no home)." if
+                        self._config.should_guard_collisions else
+                        "Robot is home, connection closed."
+                    )
             self._info("Bye.")
 
     def _show(self, state: str) -> None:
