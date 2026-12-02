@@ -66,3 +66,22 @@ All checks also run automatically before every commit and the commit is rejected
 - How fast does the table actually rotate?
 - How long does one short `move_to_q` take?
 - What does the controller do when `move_to_q` is sent while the robot is still moving?
+### Offline IK collision diagnostics (development)
+
+Apply the collision geometry and transition diagnostics patches before this
+feature. Run without connecting to any robot or camera:
+
+```sh
+uv run python -m hoop_guide.collision_ik_diagnostics --puzzle A1 --max-steps 3
+uv run python -m hoop_guide.collision_ik_diagnostics --puzzle C --max-steps 3 --plate-omega-deg-s 15
+```
+
+The command uses the virtual CRS93's real IK to plan a few consecutive rod
+path points with collision-aware selection among IK candidates. The initial
+virtual pose is chosen from the synchronization point, using `--seed-q-deg` as
+the IK reference. `--plate-x`, `--plate-y` and `--plate-heading-deg` set a
+synthetic plate pose; no camera is used. It writes `ik_collision_steps.csv`,
+`ik_collision_summary.json` and `app.log` under `runs/`. Logs include candidate
+rejections, sampled collision checks and measured calculation times. The normal
+application still uses the original planner without this new filter. This is
+not a validated robot safety system.

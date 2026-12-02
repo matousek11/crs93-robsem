@@ -2,6 +2,7 @@
 
 import dataclasses
 import functools
+import logging
 import math
 from collections.abc import Iterator
 from typing import Protocol
@@ -11,6 +12,9 @@ from numpy.typing import NDArray
 
 from hoop_guide import control
 from hoop_guide.collision import CollisionCheck
+from hoop_guide.collision_planning import CollisionInterval
+from hoop_guide.collision_planning import CollisionScene
+from hoop_guide.collision_planning import check_candidate_transition
 from hoop_guide.estimation import TableMotion
 from hoop_guide.hardware.interfaces import JointMotion
 from hoop_guide.models.hoop_mount import FLANGE_TO_HOOP
@@ -26,6 +30,8 @@ from hoop_guide.types import PlateDirections3D
 from hoop_guide.types import PlatePoints3D
 from hoop_guide.types import Points3D
 from hoop_guide.types import Pose
+
+_LOGGER = logging.getLogger(__name__)
 
 PATH_STEP = 0.015
 """Distance between neighbouring points of the hoop path [m].
@@ -234,53 +240,78 @@ class Planning:
     def choose_joint_config(
         self, hoop_pose: Pose, joint_angles: JointConfig
     ) -> JointConfig:
-        """Returns the reaching configuration nearest to the joint angles.
+        """Returns the nearest IK option passing the original checks."""
+        return self._choose_config(hoop_pose, joint_angles, None)
 
-        Of the joint configurations within the joint limits that keep the
-        robot and the hoop above the table (CollisionCheck), the one with the
-        smallest mean absolute change from joint_angles.
+    def choose_joint_config_with_collision(
+        self,
+        hoop_pose: Pose,
+        joint_angles: JointConfig,
+        interval: CollisionInterval,
+    ) -> JointConfig:
+        """Returns the nearest IK option with a clear sampled transition.
 
-        Args:
-            hoop_pose: Target pose of the hoop in the robot frame.
-            joint_angles: Joint angles the move starts from [rad].
-
-        Raises:
-            NoJointConfigError: The pose is out of reach, or only beyond the
-                joint limits or below the table.
+        This opt-in path is for offline diagnostics; ordinary robot movement
+        still calls choose_joint_config without the new collision filter.
         """
-        # 1. get available configurations from crs library
+        return self._choose_config(hoop_pose, joint_angles, interval)
+
+    def _choose_config(
+        self,
+        hoop_pose: Pose,
+        joint_angles: JointConfig,
+        interval: CollisionInterval | None,
+    ) -> JointConfig:
         flange_pose = self.hoop_mount.to_flange_pose(hoop_pose)
-        possible_configs = self.robot.get_ik_options(flange_pose)
+        candidates = self.robot.get_ik_options(flange_pose)
+        safe_configs: list[JointConfig] = []
+        rejected: list[str] = []
 
-        # 2. cut-off configurations beyond the joint limits and below the
-        # table, see CollisionCheck
-        # TODO: cut-off configurations that hit the rod too
-        possible_configs = [
-            config
-            for config in possible_configs
-            if self.robot.is_in_limits(config)
-            and self.collision_check.is_free(config, hoop_pose)
-        ]
+        for index, config in enumerate(candidates, start=1):
+            if not self.robot.is_in_limits(config):
+                rejected.append("joint limits")
+                continue
+            if not self.collision_check.is_free(config, hoop_pose):
+                rejected.append("original workspace clearance")
+                continue
+            if interval is not None:
+                result = check_candidate_transition(
+                    joint_angles, config, interval
+                )
+                if result.collision is not None:
+                    hit = result.collision
+                    description = (
+                        f"{hit.body} vs {hit.obstacle} "
+                        f"(path {100 * (result.fraction or 0):.1f} %, "
+                        f"clearance {1000 * hit.clearance_m:.1f} mm)"
+                    )
+                    rejected.append(description)
+                    _LOGGER.info(
+                        "IK candidate %d rejected: %s; %d samples, %.1f ms",
+                        index, description, result.samples_checked,
+                        result.duration_ms,
+                    )
+                    continue
+                _LOGGER.info(
+                    "IK candidate %d clear in samples: %d samples, %.1f ms",
+                    index, result.samples_checked, result.duration_ms,
+                )
+            safe_configs.append(config)
 
-        # 3. stop when no config remained
-        if len(possible_configs) == 0:
+        if not safe_configs:
+            if interval is not None:
+                reasons = "; ".join(dict.fromkeys(rejected)) or "no IK options"
+                raise NoJointConfigError(
+                    "No IK option passed sampled collision filtering: "
+                    f"{reasons}."
+                )
             raise NoJointConfigError(
                 "No joint configuration reaches the hoop pose."
             )
-
-        # 4. find the configuration with the smallest average change per joint
-        curr_config = joint_angles
-        avg_change = []
-        for possible_config in possible_configs:
-            new_conf_change_sum = 0.0
-            for new_joint, curr_joint in zip(
-                possible_config, curr_config, strict=True
-            ):
-                new_conf_change_sum += abs(new_joint - curr_joint)
-
-            avg_change.append(new_conf_change_sum / len(curr_config))
-
-        return possible_configs[avg_change.index(min(avg_change))]
+        return min(
+            safe_configs,
+            key=lambda config: float(np.mean(np.abs(config - joint_angles))),
+        )
 
     def get_hoop_pose(self) -> Pose:
         """Returns the hoop pose computed from the measured joint angles."""
@@ -490,6 +521,7 @@ def plan_step(  # noqa: PLR0913
     *,
     hoop_turn: HoopTurn,
     can_flip: bool = False,
+    collision_scene: CollisionScene | None = None,
 ) -> StepPlan:
     """Plans a step to a path point, sent now and aimed at the arrival.
 
@@ -518,15 +550,13 @@ def plan_step(  # noqa: PLR0913
         ValueError: The planner cannot give a pose for the point.
     """
     arrival_time = sent_time + control.MOVE_OVERHEAD
+    # Keep the existing timing estimator unchanged. Evaluate collisions only
+    # after its initial arrival estimate, not against an unrealistically
+    # short MOVE_OVERHEAD-only interval.
     for _ in range(MAX_ARRIVAL_ESTIMATES):
         chosen_turn, target_angles = choose_hoop_turn(
-            planner,
-            kinematics,
-            index,
-            arrival_time,
-            joint_angles,
-            previous_turn=hoop_turn,
-            can_flip=can_flip,
+            planner, kinematics, index, arrival_time, joint_angles,
+            previous_turn=hoop_turn, can_flip=can_flip,
         )
         move_time = control.get_move_time(
             joint_angles, target_angles, kinematics.joint_speeds
@@ -535,6 +565,27 @@ def plan_step(  # noqa: PLR0913
         if abs(next_arrival_time - arrival_time) < ARRIVAL_TOLERANCE:
             break
         arrival_time = next_arrival_time
+
+    if collision_scene is not None:
+        for _ in range(MAX_ARRIVAL_ESTIMATES):
+            chosen_turn, target_angles = choose_hoop_turn(
+                planner, kinematics, index, arrival_time, joint_angles,
+                previous_turn=hoop_turn, can_flip=can_flip,
+                collision_interval=CollisionInterval(
+                    collision_scene, sent_time, arrival_time
+                ),
+            )
+            move_time = control.get_move_time(
+                joint_angles, target_angles, kinematics.joint_speeds
+            )
+            next_arrival_time = sent_time + control.get_lead_time(move_time)
+            if abs(next_arrival_time - arrival_time) < ARRIVAL_TOLERANCE:
+                break
+            arrival_time = next_arrival_time
+        else:
+            raise NoJointConfigError(
+                "Collision-aware arrival estimate did not converge."
+            )
     return StepPlan(
         arrival_time=arrival_time,
         hoop_turn=chosen_turn,
@@ -552,6 +603,7 @@ def choose_hoop_turn(  # noqa: PLR0913
     *,
     previous_turn: HoopTurn,
     can_flip: bool = False,
+    collision_interval: CollisionInterval | None = None,
 ) -> tuple[HoopTurn, JointConfig]:
     """Returns the hoop turn nearest to the previous one that goes.
 
@@ -586,9 +638,23 @@ def choose_hoop_turn(  # noqa: PLR0913
     last_error: Exception | None = None
     for hoop_turn in _nearest_turns_first(previous_turn):
         try:
-            target_angles = kinematics.choose_joint_config(
-                turn_hoop(hoop_pose, hoop_turn), joint_angles
-            )
+            turned_pose = turn_hoop(hoop_pose, hoop_turn)
+            if collision_interval is None:
+                target_angles = kinematics.choose_joint_config(
+                    turned_pose, joint_angles
+                )
+            else:
+                collision_solver = getattr(
+                    kinematics, "choose_joint_config_with_collision", None
+                )
+                if collision_solver is None:
+                    raise TypeError(
+                        "Collision diagnostics require Planning with "
+                        "IK options."
+                    )
+                target_angles = collision_solver(
+                    turned_pose, joint_angles, collision_interval
+                )
             check_wrist_bend(target_angles)
             if not can_flip:
                 check_joint_step(joint_angles, target_angles)
