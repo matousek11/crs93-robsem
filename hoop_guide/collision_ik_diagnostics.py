@@ -25,6 +25,7 @@ from hoop_guide.planning import HoopTurn
 from hoop_guide.planning import NoJointConfigError
 from hoop_guide.planning import Planning
 from hoop_guide.planning import RodPlanner
+from hoop_guide.planning import choose_hoop_turn
 from hoop_guide.planning import plan_step
 from hoop_guide.plate import PLATE_HEIGHT
 from hoop_guide.plate import PlatePose
@@ -88,6 +89,7 @@ def _run(args: argparse.Namespace) -> Path:  # noqa: PLR0912, PLR0915
         "robot_moves": False,
         "controller_connected": False,
         "motion_model": "sampled_linear_joints_and_constant_plate_velocity",
+        "sync_start": "search_handle_rotations_and_tilts_as_in_PuzzleMode",
         "puzzles": {},
     }
     _LOGGER.info(
@@ -105,10 +107,30 @@ def _run(args: argparse.Namespace) -> Path:  # noqa: PLR0912, PLR0915
         status = "CLEAR_IN_SAMPLES"
         reason = ""
         step_durations_ms: list[float] = []
+        sync_started = time.perf_counter()
+        sync_search_ms = 0.0
         try:
-            sync_pose = planner.get_hoop_pose(sent_time, 0, current_turn)
-            current_angles = planning.choose_joint_config(
-                sync_pose, JointConfig(current_angles)
+            # Match the real PuzzleMode start: allow alternative handle
+            # rotations and tilts, and permit a larger first joint move.
+            # A single zero-turn IK query incorrectly reports NO_SYNC for
+            # poses that the real planner can reach with another hoop turn.
+            current_turn, current_angles = choose_hoop_turn(
+                planner,
+                planning,
+                0,
+                sent_time,
+                JointConfig(current_angles),
+                previous_turn=current_turn,
+                can_flip=True,
+            )
+            sync_search_ms = (time.perf_counter() - sync_started) * 1000
+            _LOGGER.info(
+                "puzzle=%s sync IK solved after %.1f ms; "
+                "handle=%.1f deg, tilt=%.1f deg",
+                puzzle.value,
+                sync_search_ms,
+                math.degrees(current_turn.handle_angle),
+                math.degrees(current_turn.tilt),
             )
             sync_observation = check_robot_collision(
                 current_angles, plate_pose, args.plate_top_z, puzzle
@@ -188,13 +210,18 @@ def _run(args: argparse.Namespace) -> Path:  # noqa: PLR0912, PLR0915
                     )
                     break
         except NoJointConfigError as error:
+            sync_search_ms = (time.perf_counter() - sync_started) * 1000
             status, reason = "NO_SYNC", str(error)
-            _LOGGER.warning("puzzle=%s NO_SYNC: %s", puzzle.value, reason)
+            _LOGGER.warning(
+                "puzzle=%s NO_SYNC after %.1f ms: %s",
+                puzzle.value, sync_search_ms, reason,
+            )
 
         puzzle_summary = {
             "status": status,
             "reason": reason,
             "successful_steps": len(step_durations_ms),
+            "sync_search_ms": round(sync_search_ms, 3),
             "candidate_checks": stats.candidates,
             "candidate_rejections": stats.rejected,
             "samples_checked": stats.samples,

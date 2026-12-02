@@ -47,6 +47,14 @@ def test_virtual_offline_ik_diagnostic_saves_logs(tmp_path, monkeypatch):
     fake_hardware = types.ModuleType("hoop_guide.hardware.robot")
     fake_hardware.Robot = VirtualFakeRobot
     monkeypatch.setitem(sys.modules, "hoop_guide.hardware.robot", fake_hardware)
+    sync_calls = []
+    real_search = diagnostics.choose_hoop_turn
+
+    def recorded_sync_search(*args, **kwargs):
+        sync_calls.append((args[2], kwargs.get("can_flip")))
+        return real_search(*args, **kwargs)
+
+    monkeypatch.setattr(diagnostics, "choose_hoop_turn", recorded_sync_search)
     clear = CollisionObservation(False, "none", "none", 0.2)
     monkeypatch.setattr(diagnostics, "check_robot_collision", lambda *a: clear)
     monkeypatch.setattr(
@@ -62,6 +70,8 @@ def test_virtual_offline_ik_diagnostic_saves_logs(tmp_path, monkeypatch):
     assert summary["robot_moves"] is False
     assert summary["controller_connected"] is False
     assert summary["puzzles"]["A1"]["status"] == "CLEAR_IN_SAMPLES"
+    assert summary["puzzles"]["A1"]["sync_search_ms"] >= 0.0
+    assert sync_calls == [(0, True)]
     assert len(rows) == 2
     assert all(row["status"] == "CLEAR_IN_SAMPLES" for row in rows)
     assert (run_dir / "app.log").exists()
