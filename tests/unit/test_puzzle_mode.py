@@ -864,20 +864,56 @@ def test_rod_d_arrival_after_the_start_returns_home_without_going_down():
     assert run.robot.home_count == 1
 
 
-def test_mode_c_runs_without_manual_enter():
-    """The moving rod synchronizes and runs without a second key press."""
+def test_mode_c_tracks_only_point_zero_for_20_seconds_after_arrival():
+    """The timer starts at measured arrival, not at the first command."""
     run = run_puzzle_without_enter_c()
-    assert min(run.motion.heights()) == pytest.approx(BOTTOM_HEIGHT)
-    assert run.robot.home_count == 1
-    assert any("Automatic synchronization" in msg for msg in run.reporter.infos)
-    assert any("Start verified" in msg for msg in run.reporter.infos)
+    assert run.motion.moves
+    assert all(height == pytest.approx(SYNC_HEIGHT)
+               for height in run.motion.heights())
+    assert run.robot.home_count == 0
+    assert any("C tracking: point 0 VERIFIED" in msg
+               for msg in run.reporter.infos)
+    start_message = next(msg for msg in run.reporter.infos
+                         if "Starting 20 s countdown NOW" in msg)
+    start_time = float(re.search(r"t=(\d+\.\d+)", start_message).group(1))
+    # First robot move must have finished before the countdown begins.
+    assert start_time >= run.motion.moves[0][0] + MOVING_CHECKS * MOTION_POLL_PERIOD
+    assert run.clock.now() == pytest.approx(start_time + 20, abs=0.005)
+    assert all(sent <= start_time + 20 for sent, _ in run.motion.moves)
+    assert any("remaining 20 / 20" in msg for msg in run.reporter.infos)
+    assert any("remaining 00 / 20" in msg for msg in run.reporter.infos)
+    assert any("20 s elapsed" in msg for msg in run.reporter.infos)
+    assert not any("Going down the rod" in msg for msg in run.reporter.infos)
+    assert not any("Returning home" in msg for msg in run.reporter.infos)
 
 
 def run_puzzle_without_enter_c():
     return Run().run(Puzzle.C)
 
 
-def test_mode_c_never_enters_rod_when_real_hoop_cannot_track():
+def test_mode_c_timer_waits_for_later_measured_arrival():
+    """The first command must NOT start the countdown when not aligned."""
+    class InitiallyMisaligned(FakeMotion):
+        def get_hoop_pose(self):
+            pose = super().get_hoop_pose()
+            if len(self.moves) < 4:
+                pose[0, 3] += 0.07
+            return pose
+
+    run = Run(motion_class=InitiallyMisaligned).run(Puzzle.C)
+    start_message = next(msg for msg in run.reporter.infos
+                         if "Starting 20 s countdown NOW" in msg)
+    start_time = float(re.search(r"t=(\d+\.\d+)", start_message).group(1))
+    assert len(run.motion.moves) >= 4
+    assert start_time >= run.motion.moves[3][0] + MOVING_CHECKS * MOTION_POLL_PERIOD
+    assert run.robot.home_count == 0
+    assert run.clock.now() == pytest.approx(start_time + 20, abs=0.005)
+
+
+def test_mode_c_never_starts_timer_when_real_hoop_cannot_track(monkeypatch):
+    import hoop_guide.puzzle_mode as puzzle_mode
+    monkeypatch.setattr(puzzle_mode, "AUTO_SYNC_TIMEOUT", 2.0)
+
     class MisalignedMotion(FakeMotion):
         def get_hoop_pose(self):
             pose = super().get_hoop_pose()
@@ -887,10 +923,24 @@ def test_mode_c_never_enters_rod_when_real_hoop_cannot_track():
     run = Run(motion_class=MisalignedMotion).run(Puzzle.C)
     assert min(run.motion.heights()) == pytest.approx(SYNC_HEIGHT)
     assert run.robot.home_count == 0
-    assert any("timed out" in msg for msg in run.reporter.warnings)
+    assert any("countdown never started" in msg
+               for msg in run.reporter.warnings)
+    assert not any("20 s elapsed" in msg for msg in run.reporter.infos)
 
 
-def test_mode_c_refuses_automatic_entry_when_plate_is_not_visible():
+def test_mode_c_stops_tracking_if_camera_lost_after_arrival():
     run = Run(plate_hidden_after=12.0).run(Puzzle.C)
     assert min(run.motion.heights()) == pytest.approx(SYNC_HEIGHT)
-    assert any("timed out" in msg for msg in run.reporter.warnings)
+    assert run.robot.home_count == 0
+    assert any("plate observation" in msg.lower()
+               or "alignment" in msg.lower()
+               for msg in run.reporter.warnings)
+    assert not any("20 s elapsed" in msg for msg in run.reporter.infos)
+
+
+def test_mode_c_operator_c_stops_without_homing():
+    run = Run(timed_keys=[(12.0, Key.STOP)]).run(Puzzle.C)
+    assert run.robot.home_count == 0
+    assert min(run.motion.heights()) == pytest.approx(SYNC_HEIGHT)
+    assert any("stopped by operator" in msg for msg in run.reporter.infos)
+    assert not any("20 s elapsed" in msg for msg in run.reporter.infos)

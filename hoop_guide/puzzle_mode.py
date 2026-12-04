@@ -4,6 +4,8 @@ import dataclasses
 import logging
 import math
 import time
+
+import numpy as np
 from types import TracebackType
 from typing import Protocol
 from typing import Self
@@ -11,6 +13,7 @@ from typing import Self
 from hoop_guide import collision_planning
 from hoop_guide import control
 from hoop_guide.collision_planning import CollisionScene
+from hoop_guide.collision import is_clear_of_rod
 from hoop_guide.guard_timing import GUARD_PREPARE_LEAD
 from hoop_guide.estimation import TableMotion
 from hoop_guide.keyboard import Key
@@ -82,7 +85,14 @@ _SYNC_INDEX = 0
 _MILLIMETERS_PER_METER = 1000.0
 
 # Mode C is fully automatic; other puzzles preserve their existing controls.
-AUTO_SYNC_TIMEOUT = 75.0  # s, finite bound on following a moving rod
+AUTO_SYNC_TIMEOUT = 75.0  # s, maximum time allowed to acquire the point
+C_TRACK_DURATION = 20.0  # s, starts only AFTER a measured arrival at point 0
+C_TRACK_FINISH_MARGIN = 0.8  # s, avoid starting moves that outlive the timer
+C_TRACK_MAX_LOST_FIXES = 3  # consecutive bad tracking measurements
+C_TRACK_AXIS_TOLERANCE = math.radians(12.0)
+# A stopped robot near a still-turning rod is a collision risk. For a guarded
+# C tracking move, also check the target standing still during a full turn.
+C_HOLD_CHECK_MIN_PERIOD = 1.0  # s, reject unreliable near-zero angular speed
 AUTO_SEARCH_RETRY = 3.0  # s, avoid a busy loop of expensive search calls
 SYNC_POSITION_TOLERANCE = 0.012  # m; must be validated on the physical hoop
 SYNC_STABLE_STEPS = 2
@@ -188,9 +198,10 @@ class PuzzleMode:
 
     A run measures the table motion from PLATE_SAMPLE_COUNT camera frames,
     moves to the synchronization point above the rod and follows its motion.
-    For puzzle C the start is searched automatically once measured tracking
-    is stable. Other modes keep their previous Enter-to-search behavior.
-    Then it goes down the rod point by point, follows
+    For puzzle C this version ONLY follows the synchronization point for
+    20 seconds, starting the clock at the first measured arrival at point 0;
+    it never enters the rod or returns home. Other modes keep their previous
+    Enter-to-search behavior and then go down the rod point by point, follow
     the last point for BOTTOM_WAIT, goes back out to the synchronization
     point and returns home. Every step is aimed where the rod is when the
     robot arrives, the time of the move at full joint speeds times
@@ -251,6 +262,7 @@ class PuzzleMode:
         self._last_accepted_plate_frame: float | None = None
         self._bad_plate_frames = 0
         self._lead_time_bias = 0.0
+        self._last_c_seconds: int | None = None
 
     def run(self, puzzle: Puzzle) -> None:
         """Goes through the rod of the puzzle, until done or stopped.
@@ -287,7 +299,13 @@ class PuzzleMode:
             self._last_accepted_plate_frame = None
             self._bad_plate_frames = 0
             self._lead_time_bias = 0.0
+            self._last_c_seconds = None
             planner = RodPlanner(puzzle, table_motion, plate_height)
+            if puzzle is Puzzle.C:
+                # Dedicated diagnostic: never enter the rod, return home,
+                # or queue any traversal step from this mode.
+                self._track_c_only(planner)
+                return
             is_started = (
                 self._wait_at_the_start(planner)
                 if puzzle is Puzzle.D
@@ -346,6 +364,146 @@ class PuzzleMode:
             f" {abs(tracker.motion.angular_velocity):.3f} rad/s."
         )
         return tracker.motion
+
+    def _track_c_only(self, planner: RodPlanner) -> None:
+        """Follow only point 0 for 20 s after the FIRST measured alignment.
+
+        The deadline is deliberately NOT started when a command is issued.
+        Every command is finished before declaring success. This is a
+        diagnostic and does not provide hard real-time stop capability.
+        """
+        self._info(
+            "Mode C: point-0 tracking test ONLY (20 s after arrival). "
+            "No rod traversal or automatic home; c ends the test."
+        )
+        acquisition_deadline = self._clock.now() + AUTO_SYNC_TIMEOUT
+        try:
+            self._refresh_plate_prediction(planner)
+            self._step(planner, _SYNC_INDEX, can_flip=True)
+            started_at: float | None = None
+            while started_at is None:
+                if self._keyboard.poll_key() is Key.STOP:
+                    self._info("C tracking stopped by operator; holding position.")
+                    return
+                self._refresh_plate_prediction(planner)
+                if not self._c_has_recent_plate_pose():
+                    self._warn(
+                        "C tracking: no fresh trustworthy plate observation "
+                        "during alignment. No new movement commanded."
+                    )
+                    return
+                if self._sync_aligned(planner):
+                    started_at = self._clock.now()
+                    break
+                if self._clock.now() >= acquisition_deadline:
+                    self._warn(
+                        "C tracking: did not reach a verified synchronization "
+                        "point; countdown never started. Holding position."
+                    )
+                    return
+                self._step(planner, _SYNC_INDEX)
+
+            finish_at = started_at + C_TRACK_DURATION
+            self._info(
+                f"C tracking: point 0 VERIFIED at t={started_at:.3f}. "
+                f"Starting {C_TRACK_DURATION:.0f} s countdown NOW."
+            )
+            self._countdown_c(finish_at, force=True)
+            bad_fixes = 0
+            while self._clock.now() < finish_at:
+                if self._keyboard.poll_key() is Key.STOP:
+                    self._info("C tracking stopped by operator; holding position.")
+                    return
+                self._refresh_plate_prediction(planner)
+                # A stale or rejected image cannot justify another command.
+                if not self._c_has_recent_plate_pose():
+                    self._warn(
+                        "C tracking: plate observation is stale or rejected; "
+                        "stopped sending moves. Holding position."
+                    )
+                    return
+                self._countdown_c(finish_at)
+                # There is no verified low-level controller halt API. Do not
+                # issue a move whose predicted finish is after the 20 s mark.
+                moved = self._step(
+                    planner, _SYNC_INDEX, finish_by=finish_at,
+                )
+                if not moved:
+                    if not self._hold_until_c_finish(finish_at):
+                        return
+                    break
+                self._refresh_plate_prediction(planner)
+                if self._sync_aligned(planner):
+                    bad_fixes = 0
+                else:
+                    bad_fixes += 1
+                    if bad_fixes >= C_TRACK_MAX_LOST_FIXES:
+                        self._warn(
+                            "C tracking: repeated alignment failures; stopped "
+                            "sending moves. Holding position."
+                        )
+                        return
+            self._info(
+                "C tracking: 20 s elapsed. No further movement commands. "
+                "Robot remains at the last reached position (NO home). "
+                "The rotating rod may still contact a stationary hoop!"
+            )
+        except (NoJointConfigError, ValueError) as error:
+            self._warn(
+                f"C tracking interrupted: {error}. No traversal or home "
+                "command will be sent; check the rotating rod clearance."
+            )
+
+    def _c_has_recent_plate_pose(self) -> bool:
+        """True only when the last accepted camera fix is current."""
+        return (
+            self._bad_plate_frames < MAX_BAD_PLATE_FRAMES
+            and self._last_accepted_plate_frame is not None
+            and 0 <= self._clock.now() - self._last_accepted_plate_frame
+            <= MAX_PLATE_OBSERVATION_AGE
+        )
+
+    def _validate_c_stationary_hoop(self, planner: RodPlanner,
+                                     pose: Pose, arrival_time: float) -> None:
+        """Reject a pose the moving rod could sweep through once we stop.
+
+        This checks a sampled full revolution against the modelled hoop
+        ring/handle; it is NOT a certified physical clearance test.
+        """
+        omega = abs(self._table_motion.angular_velocity)
+        if omega < 2 * math.pi / 300.0:
+            raise NoJointConfigError(
+                "Table speed too low to validate stopped hoop clearance."
+            )
+        period = 2 * math.pi / omega
+        intervals = math.ceil(
+            2 * math.pi / collision_planning.MAX_SAMPLE_PLATE_TURN
+        )
+        for i in range(intervals + 1):
+            at = arrival_time + period * i / intervals
+            if not is_clear_of_rod(pose, planner.get_rod_points(at)):
+                raise NoJointConfigError(
+                    "Stationary hoop/handle may be swept by the rotating rod "
+                    "after tracking stops."
+                )
+
+    def _countdown_c(self, finish_at: float, *, force: bool = False) -> None:
+        """Show actual remaining seconds; uses monotonic rather than move time."""
+        remaining = max(0, math.ceil(finish_at - self._clock.now()))
+        if force or getattr(self, "_last_c_seconds", None) != remaining:
+            self._last_c_seconds = remaining
+            self._info(f"C TRACKING  |  remaining {remaining:02d} / 20 s")
+
+    def _hold_until_c_finish(self, finish_at: float) -> bool:
+        """Wait without new joint commands, False on operator stop."""
+        while self._clock.now() < finish_at:
+            if self._keyboard.poll_key() is Key.STOP:
+                self._info("C tracking stopped by operator; holding position.")
+                return False
+            self._countdown_c(finish_at)
+            self._clock.sleep(min(KEY_POLL_PERIOD, finish_at - self._clock.now()))
+        self._countdown_c(finish_at, force=True)
+        return True
 
     def _synchronize(self, planner: RodPlanner) -> bool:
         """Follow the free end until a safe start, automatically for mode C.
@@ -464,14 +622,11 @@ class PuzzleMode:
             )
 
     def _sync_aligned(self, planner: RodPlanner) -> bool:
-        """Require recent camera data and real robot alignment at entry."""
-        now = self._clock.now()
-        if (self._bad_plate_frames >= MAX_BAD_PLATE_FRAMES
-                or self._last_accepted_plate_frame is None
-                or now - self._last_accepted_plate_frame
-                > MAX_PLATE_OBSERVATION_AGE):
+        """Require fresh camera and measured full-pose alignment to point 0."""
+        if not self._c_has_recent_plate_pose():
             logger.info("Sync check: recent trustworthy plate pose unavailable.")
             return False
+        now = self._clock.now()
         rod = planner.get_hoop_pose(now, _SYNC_INDEX)
         later = planner.get_hoop_pose(now + ROD_VELOCITY_TIME, _SYNC_INDEX)
         speed = (later[:3, 3] - rod[:3, 3]) / ROD_VELOCITY_TIME
@@ -479,12 +634,23 @@ class PuzzleMode:
             self._motion.get_hoop_pose(), rod,
             (float(speed[0]), float(speed[1]), float(speed[2])),
         )
-        aligned = offset <= SYNC_POSITION_TOLERANCE
+        actual = self._motion.get_hoop_pose()
+        full_error = float(np.linalg.norm(actual[:3, 3] - rod[:3, 3]))
+        axis_dot = float(np.clip(actual[:3, 2] @ rod[:3, 2], -1, 1))
+        axis_error = math.acos(axis_dot)
+        aligned = (
+            offset <= SYNC_POSITION_TOLERANCE
+            and full_error <= SYNC_POSITION_TOLERANCE
+            and axis_error <= C_TRACK_AXIS_TOLERANCE
+        )
         logger.info(
-            "Sync tracking: %.1f mm transverse error, %+.1f mm ahead, "
-            "aligned=%s, timing bias=%+.3f s.",
+            "Sync tracking: %.1f mm transverse, %+.1f mm ahead, "
+            "%.1f mm full error, %.1f deg axis error, aligned=%s, "
+            "timing bias=%+.3f s.",
             offset * _MILLIMETERS_PER_METER,
             ahead * _MILLIMETERS_PER_METER,
+            full_error * _MILLIMETERS_PER_METER,
+            math.degrees(axis_error),
             aligned,
             self._lead_time_bias,
         )
@@ -730,8 +896,13 @@ class PuzzleMode:
         index: int,
         can_flip: bool = False,
         phase: RunPhase | None = None,
-    ) -> None:
+        finish_by: float | None = None,
+    ) -> bool:
         """Moves the hoop to a path point predicted for its arrival.
+
+        Returns False (without sending a command) if the deadline cannot be
+        respected conservatively; True if a move was completed.
+
 
         Args:
             planner: Path of the hoop.
@@ -749,6 +920,8 @@ class PuzzleMode:
         """
         if self._auto_sync:
             self._refresh_plate_prediction(planner)
+        if finish_by is not None and self._clock.now() >= finish_by:
+            return False
         if self._collision_scene is None:
             sent_time = self._clock.now()
             step = plan_step(
@@ -761,6 +934,13 @@ class PuzzleMode:
                 can_flip=can_flip,
                 lead_time_bias=self._lead_time_bias,
             )
+            if (finish_by is not None and
+                    step.arrival_time + C_TRACK_FINISH_MARGIN > finish_by):
+                return False
+            if self._auto_sync:
+                self._validate_c_stationary_hoop(
+                    planner, step.hoop_pose, step.arrival_time
+                )
             self._motion.move_to_ik(step.hoop_pose)
         else:
             guarded_move = getattr(
@@ -823,6 +1003,9 @@ class PuzzleMode:
                         collision_scene=self._collision_scene,
                         lead_time_bias=self._lead_time_bias,
                     )
+                if (finish_by is not None and
+                        step.arrival_time + C_TRACK_FINISH_MARGIN > finish_by):
+                    return False
                 # The command is reserved in the future. If planning uses
                 # its full budget, start again with a fresh plate prediction;
                 # never send a target aimed at an expired timestamp.
@@ -834,6 +1017,24 @@ class PuzzleMode:
                     )
                     continue
                 try:
+                    if self._auto_sync:
+                        self._validate_c_stationary_hoop(
+                            planner, step.hoop_pose, step.arrival_time
+                        )
+                    # A stop at ANY point of the 20 s test holds the robot
+                    # while the table continues rotating. Require a sampled
+                    # full-turn stationary clearance for each target, too.
+                    hold_until = None
+                    if self._auto_sync:
+                        omega = abs(self._table_motion.angular_velocity)
+                        if omega < 2 * math.pi / 300.0:
+                            raise NoJointConfigError(
+                                "Table speed too low to validate stopped hold."
+                            )
+                        hold_until = (
+                            step.arrival_time
+                            + max(C_HOLD_CHECK_MIN_PERIOD, 2 * math.pi / omega)
+                        )
                     guarded_move(
                         step.hoop_pose,
                         step.joint_angles,
@@ -841,6 +1042,7 @@ class PuzzleMode:
                         self._collision_scene,
                         start_time=sent_time,
                         arrival_time=step.arrival_time,
+                        hold_until=hold_until,
                         preparation_start_time=preparation_time,
                     )
                 except NoJointConfigError as error:
@@ -863,6 +1065,8 @@ class PuzzleMode:
                 )
         self._hoop_turn = step.hoop_turn
         while self._motion.is_in_motion():
+            if finish_by is not None:
+                self._countdown_c(finish_by)
             self._clock.sleep(MOTION_POLL_PERIOD)
         actual_time = self._clock.now() - sent_time
         expected_time = step.arrival_time - sent_time
@@ -891,6 +1095,7 @@ class PuzzleMode:
         )
         if phase is not None:
             self._log_check(planner, index, phase, sent_time)
+        return True
 
     def _log_check(
         self,
