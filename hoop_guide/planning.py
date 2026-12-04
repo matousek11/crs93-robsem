@@ -117,6 +117,39 @@ class HoopTurn:
 class Kinematics(Protocol):
     """Joint configurations and speeds of the robot."""
 
+    def move_to_tracking_configuration(
+        self,
+        hoop_pose: Pose,
+        target_angles: JointConfig,
+        expected_start_angles: JointConfig,
+    ) -> None:
+        """Send the exact previously planned tracking IK branch.
+
+        Only inexpensive endpoint checks apply. The branch cannot silently
+        switch in a second IK search. No sampled swept-volume validation is
+        claimed here; use only with verified physical clearance.
+        """
+        current = self.robot.get_joint_angles()
+        if float(np.max(np.abs(current - expected_start_angles))) > 0.02:
+            raise NoJointConfigError(
+                "C tracking: joints changed after planning; no command sent."
+            )
+        if not self.robot.is_in_limits(target_angles):
+            raise NoJointConfigError("C tracking: target outside joint limits.")
+        if not self.collision_check.is_free(target_angles, hoop_pose):
+            raise NoJointConfigError(
+                "C tracking: endpoint violates original workspace clearance."
+            )
+        flange_pose = self.hoop_mount.to_flange_pose(hoop_pose)
+        if not any(
+            np.allclose(target_angles, option, atol=1e-3, rtol=0.0)
+            for option in self.robot.get_ik_options(flange_pose)
+        ):
+            raise NoJointConfigError(
+                "C tracking: planned IK branch no longer matches target pose."
+            )
+        self.robot.set_joint_angles(target_angles)
+
     @property
     def joint_speeds(self) -> JointSpeeds:
         """Speeds of the joints in a move [rad/s]."""

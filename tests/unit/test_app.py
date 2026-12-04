@@ -46,6 +46,10 @@ class FakeRobot:
         self.ctrl_c_handler_during_shutdown = signal.getsignal(signal.SIGINT)
         self._call("shutdown")
 
+    def shutdown_without_home(self):
+        self.ctrl_c_handler_during_shutdown = signal.getsignal(signal.SIGINT)
+        self._call("shutdown_without_home")
+
 
 class FakeUI:
     def __init__(self, log, answers=()):
@@ -313,3 +317,19 @@ def test_failed_extra_action_is_reported_and_the_menu_goes_on(tmp_path):
     assert calls == ["manual move", "manual move"]
     assert any("Manual move failed." in text for text in messages(log, "error"))
     assert robot_calls(log)[-1] == "shutdown"
+
+
+def test_mode_c_without_guard_never_auto_homes_on_quit(tmp_path):
+    log, _ = run_app(tmp_path, answers=["4", "0"])
+    assert robot_calls(log) == [
+        "initialize(should_home=True)",
+        "shutdown_without_home",
+    ]
+    assert not messages(log, "error")
+
+
+def test_mode_c_without_guard_disables_unchecked_soft_home(tmp_path):
+    log, _ = run_app(tmp_path, answers=["4", "6", "0"])
+    assert "soft_home" not in robot_calls(log)
+    assert any("soft home disabled" in message.lower()
+               for message in messages(log, "warning"))

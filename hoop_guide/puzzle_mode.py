@@ -6,12 +6,14 @@ import math
 import time
 
 import numpy as np
+from numpy.typing import NDArray
 from types import TracebackType
 from typing import Protocol
 from typing import Self
 
 from hoop_guide import collision_planning
 from hoop_guide import control
+from hoop_guide.c_tracking import plan_fine_step
 from hoop_guide.collision_planning import CollisionScene
 from hoop_guide.collision import is_clear_of_rod
 from hoop_guide.guard_timing import GUARD_PREPARE_LEAD
@@ -87,9 +89,10 @@ _MILLIMETERS_PER_METER = 1000.0
 # Mode C is fully automatic; other puzzles preserve their existing controls.
 AUTO_SYNC_TIMEOUT = 75.0  # s, maximum time allowed to acquire the point
 C_TRACK_DURATION = 20.0  # s, starts only AFTER a measured arrival at point 0
-C_TRACK_FINISH_MARGIN = 0.8  # s, avoid starting moves that outlive the timer
+C_TRACK_FINISH_MARGIN = 0.25  # s, avoid starting moves that outlive the timer
 C_TRACK_MAX_LOST_FIXES = 3  # consecutive bad tracking measurements
 C_TRACK_AXIS_TOLERANCE = math.radians(12.0)
+C_FINE_PLAN_MAX_AGE = 0.25  # s, avoid dispatching stale camera targets
 # A stopped robot near a still-turning rod is a collision risk. For a guarded
 # C tracking move, also check the target standing still during a full turn.
 C_HOLD_CHECK_MIN_PERIOD = 1.0  # s, reject unreliable near-zero angular speed
@@ -403,7 +406,15 @@ class PuzzleMode:
                     return
                 self._step(planner, _SYNC_INDEX)
 
+            # C's free rod tip has a vertical axis. Keep the attained hoop
+            # orientation fixed in the robot frame, so joint 6 need not spin
+            # with the table while the CENTER tracks point 0.
+            locked_rotation = self._motion.get_hoop_pose()[:3, :3].copy()
             finish_at = started_at + C_TRACK_DURATION
+            self._info(
+                "C fine tracking: fixed hoop orientation, <=20 mm center "
+                "moves and <=15 deg joint changes; no full collision search."
+            )
             self._info(
                 f"C tracking: point 0 VERIFIED at t={started_at:.3f}. "
                 f"Starting {C_TRACK_DURATION:.0f} s countdown NOW."
@@ -425,9 +436,14 @@ class PuzzleMode:
                 self._countdown_c(finish_at)
                 # There is no verified low-level controller halt API. Do not
                 # issue a move whose predicted finish is after the 20 s mark.
-                moved = self._step(
-                    planner, _SYNC_INDEX, finish_by=finish_at,
-                )
+                if self._collision_scene is None:
+                    moved = self._step_c_fine(
+                        planner, locked_rotation, finish_at,
+                    )
+                else:
+                    moved = self._step(
+                        planner, _SYNC_INDEX, finish_by=finish_at,
+                    )
                 if not moved:
                     if not self._hold_until_c_finish(finish_at):
                         return
@@ -453,6 +469,68 @@ class PuzzleMode:
                 f"C tracking interrupted: {error}. No traversal or home "
                 "command will be sent; check the rotating rod clearance."
             )
+
+    def _step_c_fine(
+        self, planner: RodPlanner,
+        locked_rotation: NDArray[np.float64],
+        finish_at: float,
+    ) -> bool:
+        """Send one small point-0 translation, then wait for its completion.
+
+        The camera keeps running in its own thread. We never queue a second
+        move while the controller is executing the previous one.
+        """
+        prepared_at = self._clock.now()
+        if prepared_at >= finish_at:
+            return False
+        start_angles = self._motion.get_joint_angles()
+        current_pose = self._motion.get_hoop_pose()
+        arrival, target_pose, target_angles = plan_fine_step(
+            planner, self._motion, prepared_at, start_angles, current_pose,
+            locked_rotation, lead_time_bias=self._lead_time_bias,
+        )
+        if arrival + C_TRACK_FINISH_MARGIN > finish_at:
+            return False
+        # Avoid stale pose requests even when IK gets unexpectedly slow.
+        if self._clock.now() - prepared_at > C_FINE_PLAN_MAX_AGE:
+            raise NoJointConfigError(
+                "C fine tracking: pose computation exceeded 0.25 s; "
+                "no stale command sent."
+            )
+        self._validate_c_stationary_hoop(planner, target_pose, arrival)
+        tracking_move = getattr(
+            self._motion, "move_to_tracking_configuration", None
+        )
+        if tracking_move is None:
+            # Fake motion adapters use their original move_to_ik method.
+            self._motion.move_to_ik(target_pose)
+        else:
+            tracking_move(target_pose, target_angles, start_angles)
+        while self._motion.is_in_motion():
+            self._countdown_c(finish_at)
+            self._clock.sleep(MOTION_POLL_PERIOD)
+        actual_time = self._clock.now() - prepared_at
+        expected_time = arrival - prepared_at
+        residual = actual_time - expected_time
+        self._lead_time_bias = max(
+            -MAX_TIMING_BIAS,
+            min(MAX_TIMING_BIAS,
+                self._lead_time_bias + TIMING_ADAPTATION_GAIN * residual),
+        )
+        step_mm = 1000.0 * float(np.linalg.norm(
+            target_pose[:3, 3] - current_pose[:3, 3]
+        ))
+        max_joint_change = math.degrees(float(np.max(
+            np.abs(target_angles - start_angles)
+        )))
+        logger.info(
+            "C fine step: %.1f mm, max joint %.1f deg, "
+            "predicted %.3f s, actual %.3f s, residual %+.3f s, "
+            "bias %+.3f s; %.1f s remaining.",
+            step_mm, max_joint_change, expected_time, actual_time, residual,
+            self._lead_time_bias, max(0.0, finish_at - self._clock.now()),
+        )
+        return True
 
     def _c_has_recent_plate_pose(self) -> bool:
         """True only when the last accepted camera fix is current."""
@@ -1070,7 +1148,7 @@ class PuzzleMode:
             self._clock.sleep(MOTION_POLL_PERIOD)
         actual_time = self._clock.now() - sent_time
         expected_time = step.arrival_time - sent_time
-        if self._auto_sync and self._collision_scene is not None:
+        if self._auto_sync:
             residual = actual_time - expected_time
             self._lead_time_bias = max(
                 -MAX_TIMING_BIAS,

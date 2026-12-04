@@ -72,6 +72,7 @@ class App:
         self._run_dir = run_dir
         self._puzzle_mode = puzzle_mode
         self._extra_actions = extra_actions
+        self._keep_position_on_exit = False
         self._actions = self._build_actions()
 
     def run(self) -> None:
@@ -143,6 +144,10 @@ class App:
             action()
 
     def _run_mode(self, puzzle: Puzzle) -> None:
+        if puzzle is Puzzle.C:
+            # The tracking diagnostic must never trigger automatic homing,
+            # even when launched without --collision-guard.
+            self._keep_position_on_exit = True
         label = f"Mode {puzzle.value}"
         self._show(label)
         try:
@@ -153,9 +158,11 @@ class App:
             self._fail(f"{label} failed.")
 
     def _soft_home(self) -> None:
-        if self._config.should_guard_collisions:
+        if (self._config.should_guard_collisions
+                or self._keep_position_on_exit):
             self._warning(
-                "Unchecked soft home disabled in collision-guard mode."
+                "Unchecked soft home disabled after C tracking or in "
+                "collision-guard mode."
             )
             return
         self._hardware_action("Soft home", self._robot.soft_home)
@@ -203,7 +210,8 @@ class App:
             if self._robot.is_real:
                 self._show("Shutting down")
                 try:
-                    if self._config.should_guard_collisions:
+                    if (self._config.should_guard_collisions
+                            or self._keep_position_on_exit):
                         close_without_home = getattr(
                             self._robot, "shutdown_without_home", None
                         )
@@ -227,7 +235,8 @@ class App:
                 else:
                     self._info(
                         "Connection closed (no home)." if
-                        self._config.should_guard_collisions else
+                        (self._config.should_guard_collisions
+                         or self._keep_position_on_exit) else
                         "Robot is home, connection closed."
                     )
             self._info("Bye.")
