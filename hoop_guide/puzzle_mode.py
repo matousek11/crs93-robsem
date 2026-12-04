@@ -9,10 +9,12 @@ from typing import Protocol
 from typing import Self
 
 from hoop_guide import collision_planning
+from hoop_guide import control
 from hoop_guide.collision_planning import CollisionScene
 from hoop_guide.guard_timing import GUARD_PREPARE_LEAD
 from hoop_guide.estimation import TableMotion
 from hoop_guide.keyboard import Key
+from hoop_guide.planning import ARRIVAL_TOLERANCE
 from hoop_guide.planning import HoopTurn
 from hoop_guide.planning import Kinematics
 from hoop_guide.planning import NoJointConfigError
@@ -782,13 +784,38 @@ class PuzzleMode:
                     starting_angles, hoop_turn=self._hoop_turn,
                     can_flip=can_flip, lead_time_bias=self._lead_time_bias,
                 )
-                candidate = collision_planning.check_candidate_transition(
-                    starting_angles, step.joint_angles,
-                    collision_planning.CollisionInterval(
-                        self._collision_scene, sent_time, step.arrival_time
-                    ),
+                predicted_arrival = (
+                    sent_time + control.get_lead_time(
+                        control.get_move_time(
+                            starting_angles, step.joint_angles,
+                            self._motion.joint_speeds,
+                        )
+                    ) + self._lead_time_bias
                 )
-                if candidate.collision is not None:
+                timing_mismatch = abs(
+                    predicted_arrival - step.arrival_time
+                )
+                # The fast IK arrival loop may exhaust its iterations.
+                # Never collision-check/send a trajectory against an
+                # incompatible time interval; replan with the stricter
+                # collision-aware convergence check instead.
+                if timing_mismatch >= ARRIVAL_TOLERANCE:
+                    logger.warning(
+                        "Path point %d: provisional arrival estimate differs"
+                        " by %.3f s; recomputing with full collision/timing"
+                        " validation before issuing any command.",
+                        index, timing_mismatch,
+                    )
+                    needs_full_plan = True
+                else:
+                    candidate = collision_planning.check_candidate_transition(
+                        starting_angles, step.joint_angles,
+                        collision_planning.CollisionInterval(
+                            self._collision_scene, sent_time, step.arrival_time
+                        ),
+                    )
+                    needs_full_plan = candidate.collision is not None
+                if needs_full_plan:
                     step = plan_step(
                         planner, self._motion, index, sent_time,
                         starting_angles, hoop_turn=self._hoop_turn,

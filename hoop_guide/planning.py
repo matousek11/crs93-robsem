@@ -275,12 +275,33 @@ class Planning:
         if not self.collision_check.is_free(target_angles, hoop_pose):
             raise NoJointConfigError("Original workspace clearance rejected move.")
         flange_pose = self.hoop_mount.to_flange_pose(hoop_pose)
+        fresh_ik_options = self.robot.get_ik_options(flange_pose)
         if not any(
             np.allclose(target_angles, option, atol=1e-3, rtol=0.0)
-            for option in self.robot.get_ik_options(flange_pose)
+            for option in fresh_ik_options
         ):
+            # Keep rejecting the move: a larger IK tolerance could hide a
+            # target computed for another time/pose. Include diagnostics to
+            # distinguish timing inconsistency from numerical IK branching.
+            nearest_ik = min(
+                (
+                    float(np.max(np.abs(target_angles - option)))
+                    for option in fresh_ik_options
+                ),
+                default=float("inf"),
+            )
+            _, target_flange = joint_centers_and_flange(target_angles)
+            target_position_error = float(np.linalg.norm(
+                target_flange[:3, 3] - flange_pose[:3, 3]
+            ))
+            target_rotation_error = float(np.linalg.norm(
+                target_flange[:3, :3] - flange_pose[:3, :3]
+            ))
             raise NoJointConfigError(
-                "Selected IK branch no longer matches the requested pose."
+                "Selected IK branch no longer matches the requested pose "
+                f"(closest IK joint difference {nearest_ik:.4f} rad, "
+                f"target FK position error {1000 * target_position_error:.1f} mm, "
+                f"rotation matrix error {target_rotation_error:.4f})."
             )
         # The target was computed for a reserved *future* command time. Check
         # the stationary wait as well as the actual move: the plate rotates
@@ -700,6 +721,7 @@ def plan_step(  # noqa: PLR0913
     # Keep the existing timing estimator unchanged. Evaluate collisions only
     # after its initial arrival estimate, not against an unrealistically
     # short MOVE_OVERHEAD-only interval.
+    initial_estimate_converged = False
     for _ in range(MAX_ARRIVAL_ESTIMATES):
         chosen_turn, target_angles = choose_hoop_turn(
             planner, kinematics, index, arrival_time, joint_angles,
@@ -712,8 +734,19 @@ def plan_step(  # noqa: PLR0913
             sent_time + control.get_lead_time(move_time) + lead_time_bias
         )
         if abs(next_arrival_time - arrival_time) < ARRIVAL_TOLERANCE:
+            initial_estimate_converged = True
             break
         arrival_time = next_arrival_time
+
+    if collision_scene is None and not initial_estimate_converged:
+        # Iterations ended after updating arrival_time. The last IK angles
+        # still correspond to the PREVIOUS arrival time; sending that pair
+        # will fail the independently checked IK-branch validation.
+        # Re-evaluate the exact pose carried by the returned StepPlan.
+        chosen_turn, target_angles = choose_hoop_turn(
+            planner, kinematics, index, arrival_time, joint_angles,
+            previous_turn=hoop_turn, can_flip=can_flip,
+        )
 
     if collision_scene is not None:
         for _ in range(MAX_ARRIVAL_ESTIMATES):
