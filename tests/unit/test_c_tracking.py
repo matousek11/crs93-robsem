@@ -68,15 +68,46 @@ def test_c_tracking_predicts_short_step_without_wrist_rotation():
     assert target[5] == pytest.approx(q[5])
 
 
-def test_c_tracking_rejects_step_longer_than_20_mm():
+def test_c_tracking_limits_catch_up_step_to_20_mm():
+    """Large moving-target lag is broken into small, valid catch-up steps."""
     planner = MovingPoint(angular_velocity=2.0, radius=0.2)
     current = tracking_pose(planner, 0.0, np.eye(3))
     q = Kinematics().choose_joint_config(current, JointConfig(np.zeros(6)))
-    with pytest.raises(NoJointConfigError, match="target step too large"):
-        plan_fine_step(
-            planner, Kinematics(), 0.0, q, current, np.eye(3),
-            lead_time_bias=0.0,
-        )
+    arrival, pose, _ = plan_fine_step(
+        planner, Kinematics(), 0.0, q, current, np.eye(3),
+        lead_time_bias=0.0,
+    )
+    assert 0.1 < arrival < 1.0
+    assert np.linalg.norm(pose[:3, 3] - current[:3, 3]) == pytest.approx(
+        C_FINE_MAX_CENTER_STEP
+    )
+    assert np.linalg.norm(
+        planner.get_hoop_pose(arrival, 0)[:3, 3] - current[:3, 3]
+    ) > C_FINE_MAX_CENTER_STEP
+
+
+def test_c_tracking_uses_continuous_ik_selection_when_available():
+    class ContinuousIK(Kinematics):
+        def __init__(self):
+            self.selection_calls = 0
+
+        def choose_joint_config(self, hoop_pose, joint_angles):
+            raise AssertionError("Should use continuous tracking IK instead")
+
+        def choose_tracking_joint_config(
+            self, hoop_pose, joint_angles, *, max_joint_step
+        ):
+            self.selection_calls += 1
+            assert max_joint_step == pytest.approx(math.radians(15))
+            return JointConfig(np.r_[hoop_pose[:3, 3], 0.0, -1.0, 0.0])
+
+    planner = MovingPoint()
+    current = tracking_pose(planner, 0.0, np.eye(3))
+    kin = ContinuousIK()
+    q = JointConfig(np.r_[current[:3, 3], 0.0, -1.0, 0.0])
+    plan_fine_step(planner, kin, 0.0, q, current, np.eye(3),
+                   lead_time_bias=0.0)
+    assert kin.selection_calls >= 1
 
 
 def test_c_tracking_rejects_wrist_flip_even_if_pose_reachable():

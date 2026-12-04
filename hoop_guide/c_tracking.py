@@ -23,6 +23,7 @@ C_FINE_MAX_CENTER_STEP = 0.020  # m: 20 mm maximum between commands
 C_FINE_MAX_JOINT_STEP = math.radians(15.0)  # rad: never flip a joint
 C_FINE_ARRIVAL_TOLERANCE = 0.025  # s
 C_FINE_MAX_ESTIMATES = 6
+C_FINE_DAMPING = 0.65  # stabilize time/pose iteration near a moving target
 
 
 def tracking_pose(
@@ -35,6 +36,26 @@ def tracking_pose(
     return Pose(pose)
 
 
+def _bounded_pose(
+    desired: Pose, current: Pose,
+) -> tuple[Pose, float, bool]:
+    """Move toward the predicted center, never more than 20 mm in one step.
+
+    If the predicted point is too far, this is a CATCH-UP step rather than
+    an exact arrival at point 0; the camera synchronization check separately
+    confirms when the actual center reaches point 0. No large jump is sent.
+    """
+    pose = Pose(desired.copy())
+    delta = desired[:3, 3] - current[:3, 3]
+    distance = float(np.linalg.norm(delta))
+    clipped = distance > C_FINE_MAX_CENTER_STEP
+    if clipped:
+        pose[:3, 3] = current[:3, 3] + (
+            C_FINE_MAX_CENTER_STEP / distance
+        ) * delta
+    return pose, distance, clipped
+
+
 def plan_fine_step(
     planner: RodPlanner,
     kinematics: Kinematics,
@@ -45,18 +66,32 @@ def plan_fine_step(
     *,
     lead_time_bias: float,
 ) -> tuple[float, Pose, JointConfig]:
-    """Predict a short pose move, keeping the wrist branch and rotation.
+    """Predict a quick, continuous, at-most-20-mm point-0 tracking move.
 
-    Does not perform expensive sampled moving-obstacle collision search.
-    Kinematics still filters unreachable, out-of-limits and invalid endpoint
-    poses. Joint and Cartesian step bounds are checked before dispatch.
+    Adapted from the alternate branch's nearest-IK/arrival-time method:
+    predict plate pose at ARRIVAL, choose a nearby valid IK branch, update
+    arrival from the measured robot move-time model, then repeat. Unlike the
+    old fine follower, a >20 mm gap causes a bounded catch-up move, not an
+    immediate stop. It never allows an abrupt joint change or wrist flip.
     """
     arrival = sent_time + max(0.10, control.MOVE_OVERHEAD + lead_time_bias)
+    last_residual = float("inf")
     for _ in range(C_FINE_MAX_ESTIMATES):
-        target_pose = tracking_pose(planner, arrival, locked_rotation)
-        target_angles = kinematics.choose_joint_config(
-            target_pose, starting_angles
+        desired = tracking_pose(planner, arrival, locked_rotation)
+        target_pose, _distance, _clipped = _bounded_pose(desired, current_pose)
+        select_continuous = getattr(
+            kinematics, "choose_tracking_joint_config", None
         )
+        if select_continuous is None:
+            # Keep fake/virtual kinematics compatible with unit tests.
+            target_angles = kinematics.choose_joint_config(
+                target_pose, starting_angles
+            )
+        else:
+            target_angles = select_continuous(
+                target_pose, starting_angles,
+                max_joint_step=C_FINE_MAX_JOINT_STEP,
+            )
         check_wrist_bend(target_angles)
         max_change = float(np.max(np.abs(target_angles - starting_angles)))
         if max_change > C_FINE_MAX_JOINT_STEP:
@@ -65,26 +100,18 @@ def plan_fine_step(
                 f"({math.degrees(max_change):.1f} deg > "
                 f"{math.degrees(C_FINE_MAX_JOINT_STEP):.0f} deg)."
             )
-        displacement = float(np.linalg.norm(
-            target_pose[:3, 3] - current_pose[:3, 3]
-        ))
-        if displacement > C_FINE_MAX_CENTER_STEP:
-            raise NoJointConfigError(
-                "C fine tracking: target step too large "
-                f"({displacement * 1000:.1f} mm > "
-                f"{C_FINE_MAX_CENTER_STEP * 1000:.0f} mm); "
-                "cannot follow with sufficiently small steps."
-            )
         estimated_motion_time = control.get_move_time(
             starting_angles, target_angles, kinematics.joint_speeds
         )
-        next_arrival = sent_time + max(
-            0.10, control.get_lead_time(estimated_motion_time) + lead_time_bias
+        proposed_arrival = sent_time + max(
+            0.10,
+            control.get_lead_time(estimated_motion_time) + lead_time_bias,
         )
-        if abs(next_arrival - arrival) <= C_FINE_ARRIVAL_TOLERANCE:
+        last_residual = proposed_arrival - arrival
+        if abs(last_residual) <= C_FINE_ARRIVAL_TOLERANCE:
             return arrival, target_pose, target_angles
-        arrival = next_arrival
+        arrival += C_FINE_DAMPING * last_residual
     raise NoJointConfigError(
-        "C fine tracking: arrival estimate did not converge; "
-        "no command sent."
+        "C fine tracking: arrival estimate did not converge "
+        f"(residual {last_residual:+.3f} s); no command sent."
     )

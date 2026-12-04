@@ -412,8 +412,9 @@ class PuzzleMode:
             locked_rotation = self._motion.get_hoop_pose()[:3, :3].copy()
             finish_at = started_at + C_TRACK_DURATION
             self._info(
-                "C fine tracking: fixed hoop orientation, <=20 mm center "
-                "moves and <=15 deg joint changes; no full collision search."
+                "C fine tracking: nearest continuous IK (J4/J6 +/-170 deg), "
+                "<=20 mm catch-up steps, <=15 deg joint changes; "
+                "no full collision search."
             )
             self._info(
                 f"C tracking: point 0 VERIFIED at t={started_at:.3f}. "
@@ -523,12 +524,18 @@ class PuzzleMode:
         max_joint_change = math.degrees(float(np.max(
             np.abs(target_angles - start_angles)
         )))
+        actual_pose = self._motion.get_hoop_pose()
+        desired_now = planner.get_hoop_pose(self._clock.now(), _SYNC_INDEX)
+        center_error_mm = 1000.0 * float(np.linalg.norm(
+            actual_pose[:3, 3] - desired_now[:3, 3]
+        ))
         logger.info(
             "C fine step: %.1f mm, max joint %.1f deg, "
             "predicted %.3f s, actual %.3f s, residual %+.3f s, "
-            "bias %+.3f s; %.1f s remaining.",
+            "bias %+.3f s, center error %.1f mm; %.1f s remaining.",
             step_mm, max_joint_change, expected_time, actual_time, residual,
-            self._lead_time_bias, max(0.0, finish_at - self._clock.now()),
+            self._lead_time_bias, center_error_mm,
+            max(0.0, finish_at - self._clock.now()),
         )
         return True
 

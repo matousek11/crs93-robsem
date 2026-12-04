@@ -48,6 +48,11 @@ MAX_JOINT_STEP = math.radians(45.0)
 """Largest change of one joint in one step. A larger one means the joint
 configuration flips and the arm would swing with the hoop on the rod."""
 
+# Applied to C's short-step IK selection only. In the alternate planner
+# branch, joint 6 crossing +/-180 deg produced a controller discontinuity.
+C_TRACK_MAX_ROLL = math.radians(170.0)
+C_TRACK_ROLL_JOINTS = (3, 5)  # J4 and J6, zero-based
+
 HANDLE_ANGLE_STEP = math.radians(10.0)
 """Spacing of the handle angles tried when the previous one does not go
 [rad]."""
@@ -136,6 +141,18 @@ class Kinematics(Protocol):
             )
         if not self.robot.is_in_limits(target_angles):
             raise NoJointConfigError("C tracking: target outside joint limits.")
+        if np.any(np.abs(target_angles[list(C_TRACK_ROLL_JOINTS)]) > C_TRACK_MAX_ROLL):
+            raise NoJointConfigError(
+                "C tracking: J4/J6 too close to +/-180 deg."
+            )
+        # Recheck the small-step envelope at the hardware command boundary.
+        if float(np.max(np.abs(target_angles - current))) > (
+            math.radians(15.0) + 0.02
+        ):
+            raise NoJointConfigError(
+                "C tracking: commanded joint step no longer within 15 deg."
+            )
+        check_wrist_bend(target_angles)
         if not self.collision_check.is_free(target_angles, hoop_pose):
             raise NoJointConfigError(
                 "C tracking: endpoint violates original workspace clearance."
@@ -424,6 +441,55 @@ class Planning:
     ) -> JointConfig:
         """Returns the nearest IK option passing the original checks."""
         return self._choose_config(hoop_pose, joint_angles, None)
+
+    def choose_tracking_joint_config(
+        self,
+        hoop_pose: Pose,
+        joint_angles: JointConfig,
+        *,
+        max_joint_step: float,
+    ) -> JointConfig:
+        """Fast C-only IK, following the alternate planner's branch policy.
+
+        Choose the NEAREST physically allowed solution from all IK branches,
+        rather than choosing an arbitrary nearest option and then rejecting
+        its jump. The original workspace/endpoint filter still applies.
+        Additionally keep J4/J6 away from +/-180 deg and prevent a large
+        instantaneous joint change. No sampled swept-volume test is claimed.
+        """
+        flange_pose = self.hoop_mount.to_flange_pose(hoop_pose)
+        candidates = self.robot.get_ik_options(flange_pose)
+        safe = []
+        for config in candidates:
+            if not self.robot.is_in_limits(config):
+                continue
+            if np.any(np.abs(config[list(C_TRACK_ROLL_JOINTS)]) > C_TRACK_MAX_ROLL):
+                continue
+            if float(np.max(np.abs(config - joint_angles))) > max_joint_step:
+                continue
+            if get_wrist_margin(config) < 0:
+                continue
+            if not self.collision_check.is_free(config, hoop_pose):
+                continue
+            safe.append(config)
+        if not safe:
+            closest = min(
+                (math.degrees(float(np.max(np.abs(config - joint_angles))))
+                 for config in candidates),
+                default=float("nan"),
+            )
+            raise NoJointConfigError(
+                "C fine tracking: no continuous IK branch within limits, "
+                f"J4/J6 +/-170 deg and {math.degrees(max_joint_step):.0f} "
+                f"deg per step (closest raw IK change {closest:.1f} deg)."
+            )
+        return min(
+            safe,
+            key=lambda config: (
+                float(np.max(np.abs(config - joint_angles))),
+                float(np.mean(np.abs(config - joint_angles))),
+            ),
+        )
 
     def choose_joint_config_with_collision(
         self,
