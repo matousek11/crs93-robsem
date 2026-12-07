@@ -34,6 +34,9 @@ from hoop_guide.rods import Puzzle
 from hoop_guide.run_check import get_hoop_offset
 from hoop_guide.run_check import get_plate_error
 from hoop_guide.run_schedule import BOTTOM_WAIT
+from hoop_guide.run_schedule import B_TRACK_SECONDS
+from hoop_guide.run_schedule import AutomaticBRun
+from hoop_guide.run_schedule import find_automatic_b_run
 from hoop_guide.run_schedule import SEARCH_WINDOW
 from hoop_guide.run_schedule import WAITING_SEARCH_WINDOW
 from hoop_guide.run_schedule import RunPhase
@@ -88,6 +91,15 @@ _MILLIMETERS_PER_METER = 1000.0
 
 # Mode C is fully automatic; other puzzles preserve their existing controls.
 AUTO_SYNC_TIMEOUT = 75.0  # s, maximum time allowed to acquire the point
+B_SEARCH_LEAD = 25.0  # s, time for full feasibility search and approach
+B_MAX_APPROACH_LATENESS = 0.25  # s, after this the 5 s window is missed
+B_MAX_PHASE_SHIFT = 0.010  # m, reject a stale preflight before moving
+B_MAX_INITIAL_JOINT_DRIFT = math.radians(1.0)
+B_MAX_START_JOINT_DRIFT = math.radians(15.0)
+B_PLATE_POLL_PERIOD = 0.05  # s
+B_TRACK_FINISH_MARGIN = 0.15  # s; late moves still cancel the descent
+B_MAX_PLATE_AGE = 0.75  # s, require more recent fixes for automatic descent
+B_MAX_APPROACH_IK_DRIFT = math.radians(5.0)
 C_TRACK_DURATION = 20.0  # s, starts only AFTER a measured arrival at point 0
 C_TRACK_FINISH_MARGIN = 0.25  # s, avoid starting moves that outlive the timer
 C_TRACK_MAX_LOST_FIXES = 3  # consecutive bad tracking measurements
@@ -261,6 +273,7 @@ class PuzzleMode:
         self._table_motion: TableMotion | None = None
         self._planned_sent_times: dict[tuple[RunPhase, int], float] = {}
         self._auto_sync = False
+        self._use_plate_correction = False
         self._last_plate_frame: float | None = None
         self._last_accepted_plate_frame: float | None = None
         self._bad_plate_frames = 0
@@ -298,6 +311,7 @@ class PuzzleMode:
             )
             self._planned_sent_times = {}
             self._auto_sync = puzzle is Puzzle.C
+            self._use_plate_correction = puzzle in (Puzzle.B, Puzzle.C)
             self._last_plate_frame = None
             self._last_accepted_plate_frame = None
             self._bad_plate_frames = 0
@@ -308,6 +322,9 @@ class PuzzleMode:
                 # Dedicated diagnostic: never enter the rod, return home,
                 # or queue any traversal step from this mode.
                 self._track_c_only(planner)
+                return
+            if puzzle is Puzzle.B:
+                self._run_b_automatic(planner)
                 return
             is_started = (
                 self._wait_at_the_start(planner)
@@ -327,6 +344,208 @@ class PuzzleMode:
         else:
             self._info("Puzzle done, returning home.")
             self._robot.soft_home()
+
+    def _run_b_automatic(self, planner: RodPlanner) -> None:
+        """Use a preflighted start, timed approach, and 5 s point-0 tracking.
+
+        The preflight covers IK and timing, not the physical swept volume.
+        An unverified or missed alignment never initiates a rod traversal.
+        """
+        if self._collision_scene is not None:
+            self._warn(
+                "Mode B automatic preflight does not validate the full "
+                "approach/tracking swept volume with --collision-guard; "
+                "no motion commanded."
+            )
+            return
+        self._info(
+            "Mode B automatic: preflight approach, 5 s tracking, descent "
+            "and return. No Enter required; c stops before descent."
+        )
+        self._warn(
+            "B preflight checks IK and timing, not all physical collisions "
+            "of the arm, hoop and rotating rod."
+        )
+        if (self._table_motion is None or
+                abs(self._table_motion.angular_velocity) < 0.02):
+            self._warn("B rotation measurement is too small; no motion.")
+            return
+        self._refresh_plate_prediction(planner)
+        search_started = self._clock.now()
+        plan = find_automatic_b_run(
+            planner, self._motion, self._motion.get_joint_angles(),
+            self._hoop_turn, now=search_started,
+            earliest_start=search_started + max(
+                B_SEARCH_LEAD, B_TRACK_SECONDS +
+                SEARCH_TIME_MARGIN * self._expected_search_time,
+            ),
+            lead_time_bias=self._lead_time_bias,
+            table_angular_speed=self._table_motion.angular_velocity,
+        )
+        search_duration = self._clock.now() - search_started
+        self._expected_search_time = search_duration
+        if plan is None:
+            self._warn(
+                "B preflight found no IK/time-feasible complete approach, "
+                "5 s tracking, descent and return. No motion commanded."
+            )
+            return
+        if self._clock.now() + 0.1 >= plan.approach_send_time:
+            self._warn(
+                "B preflight took too long for the selected approach; "
+                "no motion commanded. Run B again to select a later phase."
+            )
+            return
+        self._accept_schedule(plan.run, search_duration)
+        self._info(
+            f"B preflight accepted: approach arrives at "
+            f"{plan.sync_time - self._clock.now():.1f} s from now, "
+            f"automatic descent in "
+            f"{plan.run.start_time - self._clock.now():.1f} s; "
+            "exactly 5 s scheduled for point-0 tracking."
+        )
+        try:
+            if not self._wait_b_until(plan.approach_send_time, planner):
+                return
+            self._refresh_plate_prediction(planner)
+            if not self._b_approach_is_still_valid(planner, plan):
+                self._warn(
+                    "B approach is stale after the camera update or joint "
+                    "state changed; no motion commanded."
+                )
+                return
+            # move_to_ik retains existing endpoint and joint-limit checks.
+            self._motion.move_to_ik(plan.approach_pose)
+            self._hoop_turn = plan.approach_turn
+            while self._motion.is_in_motion():
+                self._clock.sleep(MOTION_POLL_PERIOD)
+            if float(np.max(np.abs(
+                self._motion.get_joint_angles() - plan.approach_angles
+            ))) > B_MAX_APPROACH_IK_DRIFT:
+                self._warn(
+                    "B robot reached a different IK branch than the "
+                    "preflight; descent cancelled."
+                )
+                return
+            if self._clock.now() > plan.sync_time + B_MAX_APPROACH_LATENESS:
+                self._warn(
+                    "B reached the approach after the five-second tracking "
+                    "window began. Descent cancelled."
+                )
+                return
+            if not self._wait_b_until(plan.sync_time, planner):
+                return
+            self._refresh_plate_prediction(planner)
+            if not self._sync_aligned(planner):
+                self._warn(
+                    "B point 0 was not verified at the scheduled tracking "
+                    "start. Descent cancelled."
+                )
+                return
+            self._info("B point 0 verified: tracking for 5.0 s now.")
+            if not self._follow_b_until_start(planner, plan):
+                return
+            self._info("B synchronization verified; descending automatically.")
+            last_index = planner.point_count - 1
+            reached_index = self._go_down(planner, last_index)
+            if not self._go_back_out(planner, reached_index):
+                self._warn("B return failed; no automatic home command.")
+                return
+            self._info("B finished; no automatic home command.")
+        except (NoJointConfigError, ValueError) as error:
+            self._warn(
+                f"B automatic run cancelled: {error}. No unchecked "
+                "automatic home commanded."
+            )
+
+    def _wait_b_until(self, deadline: float, planner: RodPlanner) -> bool:
+        """Wait in the current pose, checking for a stop and fresh camera."""
+        while self._clock.now() < deadline:
+            if self._keyboard.poll_key() is Key.STOP:
+                self._info("B stopped by operator; no descent commanded.")
+                return False
+            self._refresh_plate_prediction(planner)
+            remaining = deadline - self._clock.now()
+            if remaining > 0.0:
+                self._clock.sleep(min(B_PLATE_POLL_PERIOD, remaining))
+        return True
+
+    def _b_approach_is_still_valid(
+        self, planner: RodPlanner, plan: AutomaticBRun
+    ) -> bool:
+        """Reject phase drift or joint changes since the B preflight."""
+        if not self._b_has_recent_plate_pose():
+            return False
+        current_angles = self._motion.get_joint_angles()
+        if float(np.max(np.abs(current_angles - plan.initial_angles))) > (
+            B_MAX_INITIAL_JOINT_DRIFT
+        ):
+            return False
+        predicted = planner.get_hoop_pose(
+            plan.sync_time, _SYNC_INDEX, plan.approach_turn
+        )
+        return float(np.linalg.norm(
+            predicted[:3, 3] - plan.approach_pose[:3, 3]
+        )) <= B_MAX_PHASE_SHIFT
+
+    def _b_has_recent_plate_pose(self) -> bool:
+        """Require a fresh accepted image before B automatic descent."""
+        return (
+            self._c_has_recent_plate_pose()
+            and self._last_accepted_plate_frame is not None
+            and self._clock.now() - self._last_accepted_plate_frame
+            <= B_MAX_PLATE_AGE
+        )
+
+    def _follow_b_until_start(
+        self, planner: RodPlanner, plan: AutomaticBRun
+    ) -> bool:
+        """Track point 0 until the preflighted descent time, not on Enter."""
+        last_verified: float | None = None
+        last_countdown: int | None = None
+        while self._clock.now() < plan.run.start_time:
+            remaining = max(
+                0, math.ceil(plan.run.start_time - self._clock.now())
+            )
+            if remaining != last_countdown:
+                self._info(f"B TRACKING | remaining {remaining:02d} / 05 s")
+                last_countdown = remaining
+            if self._keyboard.poll_key() is Key.STOP:
+                self._info("B stopped during tracking; descent cancelled.")
+                return False
+            self._refresh_plate_prediction(planner)
+            if not self._b_has_recent_plate_pose():
+                self._warn("B camera tracking is stale; descent cancelled.")
+                return False
+            if self._sync_aligned(planner):
+                last_verified = self._clock.now()
+            if not self._step(
+                planner, _SYNC_INDEX, finish_by=plan.run.start_time,
+                finish_margin=B_TRACK_FINISH_MARGIN,
+            ):
+                if not self._wait_b_until(plan.run.start_time, planner):
+                    return False
+                break
+        self._info("B TRACKING | remaining 00 / 05 s")
+        self._refresh_plate_prediction(planner)
+        now = self._clock.now()
+        if now > plan.run.start_time + MAX_START_LATENESS:
+            self._warn("B planned descent time was missed; no descent.")
+            return False
+        if (last_verified is None or now - last_verified >
+                B_MAX_PLATE_AGE or not self._b_has_recent_plate_pose()
+                or not self._sync_aligned(planner)):
+            self._warn("B alignment was lost before descent; no descent.")
+            return False
+        if float(np.max(np.abs(
+            self._motion.get_joint_angles() - plan.start_angles
+        ))) > B_MAX_START_JOINT_DRIFT:
+            self._warn(
+                "B current joints differ too much from the preflighted "
+                "start configuration; descent cancelled."
+            )
+            return False
+        return True
 
     def _missing_requirement(self) -> str:
         """Returns what a run misses, called when something is missing."""
@@ -670,7 +889,7 @@ class PuzzleMode:
         The fitted angular velocity and rotation center stay unchanged.
         Outlier readings do not send the robot to another location.
         """
-        if not self._auto_sync or self._frames is None:
+        if not self._use_plate_correction or self._frames is None:
             return
         frame = self._frames.latest
         if frame is None or self._homography is None:
@@ -982,6 +1201,7 @@ class PuzzleMode:
         can_flip: bool = False,
         phase: RunPhase | None = None,
         finish_by: float | None = None,
+        finish_margin: float = C_TRACK_FINISH_MARGIN,
     ) -> bool:
         """Moves the hoop to a path point predicted for its arrival.
 
@@ -1003,7 +1223,7 @@ class PuzzleMode:
                 is sent.
             ValueError: The planner cannot give a pose for the point.
         """
-        if self._auto_sync:
+        if self._use_plate_correction:
             self._refresh_plate_prediction(planner)
         if finish_by is not None and self._clock.now() >= finish_by:
             return False
@@ -1020,7 +1240,7 @@ class PuzzleMode:
                 lead_time_bias=self._lead_time_bias,
             )
             if (finish_by is not None and
-                    step.arrival_time + C_TRACK_FINISH_MARGIN > finish_by):
+                    step.arrival_time + finish_margin > finish_by):
                 return False
             if self._auto_sync:
                 self._validate_c_stationary_hoop(
@@ -1089,7 +1309,7 @@ class PuzzleMode:
                         lead_time_bias=self._lead_time_bias,
                     )
                 if (finish_by is not None and
-                        step.arrival_time + C_TRACK_FINISH_MARGIN > finish_by):
+                        step.arrival_time + finish_margin > finish_by):
                     return False
                 # The command is reserved in the future. If planning uses
                 # its full budget, start again with a fresh plate prediction;
@@ -1150,12 +1370,12 @@ class PuzzleMode:
                 )
         self._hoop_turn = step.hoop_turn
         while self._motion.is_in_motion():
-            if finish_by is not None:
+            if finish_by is not None and self._auto_sync:
                 self._countdown_c(finish_by)
             self._clock.sleep(MOTION_POLL_PERIOD)
         actual_time = self._clock.now() - sent_time
         expected_time = step.arrival_time - sent_time
-        if self._auto_sync:
+        if self._use_plate_correction:
             residual = actual_time - expected_time
             self._lead_time_bias = max(
                 -MAX_TIMING_BIAS,

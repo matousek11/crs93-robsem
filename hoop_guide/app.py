@@ -144,9 +144,9 @@ class App:
             action()
 
     def _run_mode(self, puzzle: Puzzle) -> None:
-        if puzzle is Puzzle.C:
-            # The tracking diagnostic must never trigger automatic homing,
-            # even when launched without --collision-guard.
+        if puzzle in (Puzzle.B, Puzzle.C):
+            # Never automatically home after tracking or traversing a moving
+            # rod; a direct home motion has no verified clearance.
             self._keep_position_on_exit = True
         label = f"Mode {puzzle.value}"
         self._show(label)
@@ -161,7 +161,7 @@ class App:
         if (self._config.should_guard_collisions
                 or self._keep_position_on_exit):
             self._warning(
-                "Unchecked soft home disabled after C tracking or in "
+                "Unchecked soft home disabled after B/C or in "
                 "collision-guard mode."
             )
             return

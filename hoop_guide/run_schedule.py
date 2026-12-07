@@ -75,6 +75,27 @@ READY_FLAG_DELAY = 0.0
 """Time from the robot arriving to the controller reporting it ready [s]."""
 
 JOINT_MARGIN_TOLERANCE = math.radians(2.0)
+
+B_TRACK_SECONDS = 5.0
+"""Planned time between reaching the moving sync point and descending [s]."""
+
+B_TRACK_SAMPLE_STEP = 1.0
+"""Offline spacing of point-0 tracking feasibility checks [s]."""
+
+B_APPROACH_EARLY_MARGIN = 0.30
+"""Nominal early completion margin for the initial approach [s]."""
+
+B_DISPATCH_MARGIN = 0.50
+"""Time reserved between finishing the search and first motion [s]."""
+
+B_START_SEARCH_STEP = 0.5
+"""Time between B start-phase candidates [s]."""
+
+B_START_SEARCH_WINDOW = 60.0
+"""Search horizon for B, allowing more than one rotation of the plate [s]."""
+
+B_MIN_JOINT_MARGIN = math.radians(2.0)
+"""Reject B schedules with a smaller margin to the joint/wrist limits."""
 """Starts whose joint limit margin is at most this much smaller than the
 best one count as equally good, the earliest of them is chosen, because
 the prediction gets worse with time [rad]."""
@@ -130,6 +151,25 @@ class RunSchedule:
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
+class AutomaticBRun:
+    """B preflight: timed approach, point-0 tracking and full rod run.
+
+    This is an IK/time feasibility check, not a proof of collision clearance.
+    """
+
+    initial_angles: JointConfig
+    approach_send_time: float
+    sync_time: float
+    approach_pose: Pose
+    approach_angles: JointConfig
+    approach_turn: HoopTurn
+    start_angles: JointConfig
+    start_turn: HoopTurn
+    run: RunSchedule
+    joint_margin: float
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
 class WaitingStart:
     """A run whose hoop waits standing, see find_waiting_run_schedules.
 
@@ -149,6 +189,108 @@ class WaitingStart:
     joint_angles: JointConfig
     lead_time: float
     schedule: RunSchedule
+
+
+def find_automatic_b_run(  # noqa: PLR0913
+    planner: RodPlanner,
+    kinematics: Kinematics,
+    initial_angles: JointConfig,
+    initial_turn: HoopTurn,
+    *,
+    now: float,
+    earliest_start: float,
+    lead_time_bias: float = 0.0,
+    table_angular_speed: float = 0.2,
+) -> AutomaticBRun | None:
+    """Find a feasible B descent with a timed approach and 5 s tracking.
+
+    A candidate starts at ``start_time``. The moving point 0 is reached at
+    ``start_time - B_TRACK_SECONDS``. The preflight tests the approach from
+    the *current* joint configuration, tracking each second, and the complete
+    descent, bottom wait and ascent, preserving IK branch continuity.
+
+    The simulated tracking checks joint reachability and a time envelope;
+    physical synchronization and obstacle clearance must still be checked
+    while executing. Candidates with no time to send the approach after the
+    search are excluded.
+    """
+    candidates: list[AutomaticBRun] = []
+    rotation_period = 2 * math.pi / max(0.02, abs(table_angular_speed))
+    horizon = max(now + B_START_SEARCH_WINDOW,
+                  earliest_start + min(60.0, rotation_period))
+    candidate_count = math.floor((horizon - earliest_start) /
+                                 B_START_SEARCH_STEP) + 1
+    for index in range(candidate_count):
+        start_time = earliest_start + index * B_START_SEARCH_STEP
+        sync_time = start_time - B_TRACK_SECONDS
+        try:
+            approach_turn, approach_angles = choose_hoop_turn(
+                planner, kinematics, _SYNC_INDEX, sync_time, initial_angles,
+                previous_turn=initial_turn, can_flip=True,
+            )
+            approach_pose = planner.get_hoop_pose(
+                sync_time, _SYNC_INDEX, approach_turn
+            )
+            approach_duration = control.get_lead_time(control.get_move_time(
+                initial_angles, approach_angles, kinematics.joint_speeds,
+            )) + max(0.0, lead_time_bias)
+            approach_send_time = (
+                sync_time - approach_duration - B_APPROACH_EARLY_MARGIN
+            )
+            if approach_send_time < now + B_DISPATCH_MARGIN:
+                continue
+            margin = _get_joint_margin(approach_angles, kinematics.joint_limits)
+            angles, turn = approach_angles, approach_turn
+            previous_time = sync_time
+            for sample in range(1, round(B_TRACK_SECONDS /
+                                         B_TRACK_SAMPLE_STEP) + 1):
+                sample_time = sync_time + sample * B_TRACK_SAMPLE_STEP
+                turn, next_angles = choose_hoop_turn(
+                    planner, kinematics, _SYNC_INDEX, sample_time, angles,
+                    previous_turn=turn,
+                )
+                duration = control.get_lead_time(control.get_move_time(
+                    angles, next_angles, kinematics.joint_speeds,
+                )) + max(0.0, lead_time_bias)
+                if duration > sample_time - previous_time:
+                    raise NoJointConfigError(
+                        "Robot cannot keep up with point 0 during B tracking."
+                    )
+                margin = min(margin, _get_joint_margin(
+                    next_angles, kinematics.joint_limits,
+                ))
+                angles, previous_time = next_angles, sample_time
+            run = _simulate_run(
+                planner, kinematics, angles, turn, start_time,
+                lead_time_bias=lead_time_bias,
+            )
+            if run is None:
+                continue
+            margin = min(margin, run.joint_margin)
+            if margin < B_MIN_JOINT_MARGIN:
+                continue
+        except (NoJointConfigError, ValueError):
+            continue
+        candidates.append(AutomaticBRun(
+            initial_angles=JointConfig(np.asarray(initial_angles).copy()),
+            approach_send_time=approach_send_time,
+            sync_time=sync_time,
+            approach_pose=approach_pose,
+            approach_angles=JointConfig(np.asarray(approach_angles).copy()),
+            approach_turn=approach_turn,
+            start_angles=JointConfig(np.asarray(angles).copy()),
+            start_turn=turn,
+            run=run,
+            joint_margin=margin,
+        ))
+    if not candidates:
+        return None
+    # Prefer the earliest of the starts whose joint margin is near the best.
+    best_margin = max(candidate.joint_margin for candidate in candidates)
+    return next(
+        candidate for candidate in candidates
+        if candidate.joint_margin >= best_margin - JOINT_MARGIN_TOLERANCE
+    )
 
 
 def find_run_schedule(  # noqa: PLR0913

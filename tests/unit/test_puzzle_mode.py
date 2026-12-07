@@ -944,3 +944,77 @@ def test_mode_c_operator_c_stops_without_homing():
     assert min(run.motion.heights()) == pytest.approx(SYNC_HEIGHT)
     assert any("stopped by operator" in msg for msg in run.reporter.infos)
     assert not any("20 s elapsed" in msg for msg in run.reporter.infos)
+
+
+def test_b_automatic_no_enter_preflights_tracking_and_descends():
+    run = Run().run(Puzzle.B)
+    assert any('B preflight accepted' in info for info in run.reporter.infos)
+    assert any('B point 0 verified' in info for info in run.reporter.infos)
+    assert any(
+        'B synchronization verified' in info for info in run.reporter.infos
+    )
+    assert min(run.motion.heights()) == pytest.approx(BOTTOM_HEIGHT)
+    assert run.robot.home_count == 0
+
+
+def test_b_automatic_no_plan_does_not_move():
+    run = Run(is_reachable_in_search=lambda pose, t: False).run(Puzzle.B)
+    assert run.motion.moves == []
+    assert any('B preflight' in warning for warning in run.reporter.warnings)
+
+
+def test_b_stop_before_approach_sends_no_motion():
+    run = Run(timed_keys=[(12.0, Key.STOP)]).run(Puzzle.B)
+    assert run.motion.moves == []
+    assert any('stopped by operator' in info for info in run.reporter.infos)
+    assert run.robot.home_count == 0
+
+
+def test_b_stale_camera_before_approach_cancels_without_moving():
+    run = Run(plate_hidden_after=12.0).run(Puzzle.B)
+    assert run.motion.moves == []
+    assert any('stale' in message for message in run.reporter.warnings)
+    assert run.robot.home_count == 0
+
+
+def test_b_camera_lost_during_tracking_never_descends():
+    run = Run(plate_hidden_after=30.3).run(Puzzle.B)
+    assert run.motion.moves
+    assert min(run.motion.heights()) == pytest.approx(SYNC_HEIGHT)
+    assert any('stale' in msg or 'alignment was lost' in msg
+               for msg in run.reporter.warnings)
+    assert run.robot.home_count == 0
+
+
+def test_b_late_initial_motion_does_not_start_descent():
+    class VerySlowMotion(FakeMotion):
+        def move_to_ik(self, hoop_pose):
+            super().move_to_ik(hoop_pose)
+            self._remaining_checks = 250
+
+    run = Run(motion_class=VerySlowMotion).run(Puzzle.B)
+    assert run.motion.moves
+    assert min(run.motion.heights()) == pytest.approx(SYNC_HEIGHT)
+    assert any('after the five-second tracking' in msg
+               for msg in run.reporter.warnings)
+    assert run.robot.home_count == 0
+
+
+def test_b_descends_five_seconds_after_verified_arrival():
+    run = Run()
+    timestamps = []
+    original_info = run.reporter.info
+
+    def record_time(message):
+        timestamps.append((run.clock.now(), message))
+        original_info(message)
+
+    run.reporter.info = record_time
+    run.run(Puzzle.B)
+    verified = next(time for time, message in timestamps
+                    if 'B point 0 verified' in message)
+    descended = next(time for time, message in timestamps
+                     if 'B synchronization verified' in message)
+    assert descended - verified == pytest.approx(5.0, abs=0.1)
+    assert any('B TRACKING | remaining 00 / 05 s' in message
+               for _, message in timestamps)
