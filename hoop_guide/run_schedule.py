@@ -13,6 +13,7 @@ error of the prediction or of the step times.
 """
 
 import dataclasses
+from collections import Counter
 import enum
 import math
 import logging
@@ -215,6 +216,13 @@ def find_automatic_b_run(  # noqa: PLR0913
     search are excluded.
     """
     candidates: list[AutomaticBRun] = []
+    rejected: Counter[str] = Counter()
+    examples: dict[str, str] = {}
+
+    def record_rejection(stage: str, reason: str) -> None:
+        rejected[stage] += 1
+        examples.setdefault(stage, reason)
+
     rotation_period = 2 * math.pi / max(0.02, abs(table_angular_speed))
     horizon = max(now + B_START_SEARCH_WINDOW,
                   earliest_start + min(60.0, rotation_period))
@@ -223,6 +231,7 @@ def find_automatic_b_run(  # noqa: PLR0913
     for index in range(candidate_count):
         start_time = earliest_start + index * B_START_SEARCH_STEP
         sync_time = start_time - B_TRACK_SECONDS
+        stage = "approach IK"
         try:
             approach_turn, approach_angles = choose_hoop_turn(
                 planner, kinematics, _SYNC_INDEX, sync_time, initial_angles,
@@ -238,12 +247,19 @@ def find_automatic_b_run(  # noqa: PLR0913
                 sync_time - approach_duration - B_APPROACH_EARLY_MARGIN
             )
             if approach_send_time < now + B_DISPATCH_MARGIN:
+                record_rejection(
+                    "approach timing",
+                    f"need send at {approach_send_time - now:+.2f}s "
+                    f"relative to search start, require >= "
+                    f"{B_DISPATCH_MARGIN:.2f}s",
+                )
                 continue
             margin = _get_joint_margin(approach_angles, kinematics.joint_limits)
             angles, turn = approach_angles, approach_turn
             previous_time = sync_time
             for sample in range(1, round(B_TRACK_SECONDS /
                                          B_TRACK_SAMPLE_STEP) + 1):
+                stage = f"tracking sample {sample}"
                 sample_time = sync_time + sample * B_TRACK_SAMPLE_STEP
                 turn, next_angles = choose_hoop_turn(
                     planner, kinematics, _SYNC_INDEX, sample_time, angles,
@@ -260,16 +276,27 @@ def find_automatic_b_run(  # noqa: PLR0913
                     next_angles, kinematics.joint_limits,
                 ))
                 angles, previous_time = next_angles, sample_time
+            stage = "descent/return"
+            run_failures: list[str] = []
             run = _simulate_run(
                 planner, kinematics, angles, turn, start_time,
                 lead_time_bias=lead_time_bias,
+                rejection_details=run_failures,
             )
             if run is None:
+                record_rejection(stage, run_failures[0] if run_failures
+                                 else "simulation rejected without details")
                 continue
             margin = min(margin, run.joint_margin)
             if margin < B_MIN_JOINT_MARGIN:
+                record_rejection(
+                    "joint/wrist margin",
+                    f"minimum {math.degrees(margin):.2f} deg, "
+                    f"required {math.degrees(B_MIN_JOINT_MARGIN):.2f} deg",
+                )
                 continue
-        except (NoJointConfigError, ValueError):
+        except (NoJointConfigError, ValueError) as error:
+            record_rejection(stage, str(error))
             continue
         candidates.append(AutomaticBRun(
             initial_angles=JointConfig(np.asarray(initial_angles).copy()),
@@ -283,6 +310,15 @@ def find_automatic_b_run(  # noqa: PLR0913
             run=run,
             joint_margin=margin,
         ))
+    _LOGGER.warning(
+        "B preflight diagnostic: %d candidates checked; %d accepted.",
+        candidate_count, len(candidates),
+    )
+    for stage, count in rejected.most_common():
+        _LOGGER.warning(
+            "B preflight rejected %d at %s; example: %s",
+            count, stage, examples[stage],
+        )
     if not candidates:
         return None
     # Prefer the earliest of the starts whose joint margin is near the best.
@@ -601,6 +637,7 @@ def _simulate_run(
     guarded: bool = False,
     lead_time_bias: float = 0.0,
     guard_prepare_lead: float = GUARD_PREPARE_LEAD,
+    rejection_details: list[str] | None = None,
 ) -> RunSchedule | None:
     """Simulates the run from start_time, None when a step does not go."""
     last_index = planner.point_count - 1
@@ -610,11 +647,18 @@ def _simulate_run(
 
     def simulate(phase: RunPhase, index: int) -> None:
         nonlocal time, angles, turn, margin
-        step, step_margin = _simulate_step(
-            planner, kinematics, phase, index, time, angles, turn,
-            guarded=guarded, lead_time_bias=lead_time_bias,
-            guard_prepare_lead=guard_prepare_lead,
-        )
+        try:
+            step, step_margin = _simulate_step(
+                planner, kinematics, phase, index, time, angles, turn,
+                guarded=guarded, lead_time_bias=lead_time_bias,
+                guard_prepare_lead=guard_prepare_lead,
+            )
+        except (NoJointConfigError, ValueError) as error:
+            if rejection_details is not None:
+                rejection_details.append(
+                    f"{phase.value} point {index}: {error}"
+                )
+            raise
         steps.append(step)
         margin = min(margin, step_margin)
         time = step.arrival_time + READY_FLAG_DELAY

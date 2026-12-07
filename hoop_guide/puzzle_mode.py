@@ -92,6 +92,7 @@ _MILLIMETERS_PER_METER = 1000.0
 # Mode C is fully automatic; other puzzles preserve their existing controls.
 AUTO_SYNC_TIMEOUT = 75.0  # s, maximum time allowed to acquire the point
 B_SEARCH_LEAD = 25.0  # s, time for full feasibility search and approach
+B_PREFLIGHT_DIAGNOSTIC_ONLY = True  # Never send any B motion in this diagnostic build.
 B_MAX_APPROACH_LATENESS = 0.25  # s, after this the 5 s window is missed
 B_MAX_PHASE_SHIFT = 0.010  # m, reject a stale preflight before moving
 B_MAX_INITIAL_JOINT_DRIFT = math.radians(1.0)
@@ -388,6 +389,12 @@ class PuzzleMode:
             self._warn(
                 "B preflight found no IK/time-feasible complete approach, "
                 "5 s tracking, descent and return. No motion commanded."
+            )
+            return
+        if B_PREFLIGHT_DIAGNOSTIC_ONLY:
+            self._info(
+                "B diagnostic-only: a feasible plan WAS found, but all "
+                "robot movement is disabled in this diagnostic patch."
             )
             return
         if self._clock.now() + 0.1 >= plan.approach_send_time:
