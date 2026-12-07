@@ -80,7 +80,7 @@ JOINT_MARGIN_TOLERANCE = math.radians(2.0)
 B_TRACK_SECONDS = 5.0
 """Planned time between reaching the moving sync point and descending [s]."""
 
-B_TRACK_SAMPLE_STEP = 1.0
+B_TRACK_SAMPLE_STEP = 1.25
 """Offline spacing of point-0 tracking feasibility checks [s]."""
 
 B_APPROACH_EARLY_MARGIN = 0.30
@@ -89,7 +89,7 @@ B_APPROACH_EARLY_MARGIN = 0.30
 B_DISPATCH_MARGIN = 0.50
 """Time reserved between finishing the search and first motion [s]."""
 
-B_START_SEARCH_STEP = 0.5
+B_START_SEARCH_STEP = 0.25
 """Time between B start-phase candidates [s]."""
 
 B_START_SEARCH_WINDOW = 60.0
