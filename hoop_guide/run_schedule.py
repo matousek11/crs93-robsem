@@ -89,11 +89,11 @@ B_APPROACH_EARLY_MARGIN = 0.30
 B_DISPATCH_MARGIN = 0.50
 """Time reserved between finishing the search and first motion [s]."""
 
-B_START_SEARCH_STEP = 0.25
+B_START_SEARCH_STEP = 0.5
 """Time between B start-phase candidates [s]."""
 
-B_START_SEARCH_WINDOW = 60.0
-"""Search horizon for B, allowing more than one rotation of the plate [s]."""
+B_START_SEARCH_WINDOW = 30.0
+"""B searches approximately one full plate revolution after earliest_start [s]."""
 
 B_MIN_JOINT_MARGIN = math.radians(2.0)
 """Reject B schedules with a smaller margin to the joint/wrist limits."""
@@ -153,9 +153,10 @@ class RunSchedule:
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class AutomaticBRun:
-    """B preflight: timed approach, point-0 tracking and full rod run.
+    """B preflight: timed approach, five-second tracking and descent.
 
-    This is an IK/time feasibility check, not a proof of collision clearance.
+    The return is handled online, as in the improved trajectory branch.
+    This is NOT a collision-clearance or safe-return guarantee.
     """
 
     initial_angles: JointConfig
@@ -203,19 +204,15 @@ def find_automatic_b_run(  # noqa: PLR0913
     lead_time_bias: float = 0.0,
     table_angular_speed: float = 0.2,
 ) -> AutomaticBRun | None:
-    """Find a feasible B descent with a timed approach and 5 s tracking.
+    """Choose a B start using the short descent search from the older branch.
 
-    A candidate starts at ``start_time``. The moving point 0 is reached at
-    ``start_time - B_TRACK_SECONDS``. The preflight tests the approach from
-    the *current* joint configuration, tracking each second, and the complete
-    descent, bottom wait and ascent, preserving IK branch continuity.
-
-    The simulated tracking checks joint reachability and a time envelope;
-    physical synchronization and obstacle clearance must still be checked
-    while executing. Candidates with no time to send the approach after the
-    search are excluded.
+    The timed approach and five-second tracking are still preflighted. The
+    simulated run checks the descent and bottom wait, but NOT the return.
+    Returning is handled online by PuzzleMode, as in the improved branch.
+    This is no assurance that the arm can exit the rotating rod safely.
     """
     candidates: list[AutomaticBRun] = []
+    best_short_margin = -math.inf
     rejected: Counter[str] = Counter()
     examples: dict[str, str] = {}
 
@@ -224,8 +221,8 @@ def find_automatic_b_run(  # noqa: PLR0913
         examples.setdefault(stage, reason)
 
     rotation_period = 2 * math.pi / max(0.02, abs(table_angular_speed))
-    horizon = max(now + B_START_SEARCH_WINDOW,
-                  earliest_start + min(60.0, rotation_period))
+    # One full table revolution is enough to test every unique phase.
+    horizon = earliest_start + min(B_START_SEARCH_WINDOW, rotation_period)
     candidate_count = math.floor((horizon - earliest_start) /
                                  B_START_SEARCH_STEP) + 1
     for index in range(candidate_count):
@@ -276,12 +273,13 @@ def find_automatic_b_run(  # noqa: PLR0913
                     next_angles, kinematics.joint_limits,
                 ))
                 angles, previous_time = next_angles, sample_time
-            stage = "descent/return"
+            stage = "descent (better-branch search)"
             run_failures: list[str] = []
             run = _simulate_run(
                 planner, kinematics, angles, turn, start_time,
                 lead_time_bias=lead_time_bias,
                 rejection_details=run_failures,
+                include_return=False,
             )
             if run is None:
                 record_rejection(stage, run_failures[0] if run_failures
@@ -289,6 +287,7 @@ def find_automatic_b_run(  # noqa: PLR0913
                 continue
             margin = min(margin, run.joint_margin)
             if margin < B_MIN_JOINT_MARGIN:
+                best_short_margin = max(best_short_margin, margin)
                 record_rejection(
                     "joint/wrist margin",
                     f"minimum {math.degrees(margin):.2f} deg, "
@@ -320,6 +319,13 @@ def find_automatic_b_run(  # noqa: PLR0913
             count, stage, examples[stage],
         )
     if not candidates:
+        if best_short_margin > -math.inf:
+            _LOGGER.warning(
+                "B best rejected joint/wrist margin: %.2f deg; "
+                "the required minimum remains %.2f deg.",
+                math.degrees(best_short_margin),
+                math.degrees(B_MIN_JOINT_MARGIN),
+            )
         return None
     # Prefer the earliest of the starts whose joint margin is near the best.
     best_margin = max(candidate.joint_margin for candidate in candidates)
@@ -638,8 +644,9 @@ def _simulate_run(
     lead_time_bias: float = 0.0,
     guard_prepare_lead: float = GUARD_PREPARE_LEAD,
     rejection_details: list[str] | None = None,
+    include_return: bool = True,
 ) -> RunSchedule | None:
-    """Simulates the run from start_time, None when a step does not go."""
+    """Simulates the run; optionally skips ascent, as in the older branch."""
     last_index = planner.point_count - 1
     time, angles, turn = start_time, joint_angles, hoop_turn
     steps: list[SimulatedStep] = []
@@ -670,8 +677,9 @@ def _simulate_run(
         wait_end = time + BOTTOM_WAIT
         while time < wait_end:
             simulate(RunPhase.BOTTOM, last_index)
-        for index in range(last_index - 1, _SYNC_INDEX - 1, -1):
-            simulate(RunPhase.UP, index)
+        if include_return:
+            for index in range(last_index - 1, _SYNC_INDEX - 1, -1):
+                simulate(RunPhase.UP, index)
     except (NoJointConfigError, ValueError):
         return None
     return RunSchedule(start_time, margin, tuple(steps))

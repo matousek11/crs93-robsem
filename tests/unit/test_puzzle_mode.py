@@ -978,7 +978,7 @@ def test_b_stale_camera_before_approach_cancels_without_moving():
 
 
 def test_b_camera_lost_during_tracking_never_descends():
-    run = Run(plate_hidden_after=30.3).run(Puzzle.B)
+    run = Run(plate_hidden_after=40.3).run(Puzzle.B)
     assert run.motion.moves
     assert min(run.motion.heights()) == pytest.approx(SYNC_HEIGHT)
     assert any('stale' in msg or 'alignment was lost' in msg

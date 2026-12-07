@@ -360,3 +360,40 @@ def test_no_waiting_start_is_chosen_when_every_start_is_too_near():
     last_start = waiting_starts[-1].schedule.start_time
 
     assert choose_waiting_start(waiting_starts, last_start) is None
+
+
+def test_better_style_preflight_simulates_descent_without_forcing_ascent(monkeypatch):
+    """A blocked UP branch must not erase a valid better-branch DOWN plan."""
+    from hoop_guide import run_schedule
+    from hoop_guide.run_schedule import SimulatedStep
+
+    class ShortPlanner:
+        point_count = 3
+
+    seen_phases = []
+    initial = JointConfig(np.zeros(6))
+
+    def fake_step(planner, kinematics, phase, index, sent_time,
+                  joint_angles, hoop_turn, **kwargs):
+        seen_phases.append(phase)
+        if phase is RunPhase.UP:
+            raise NoJointConfigError('only return is unreachable')
+        step = SimulatedStep(phase, index, sent_time, sent_time + 0.25,
+                             hoop_turn, joint_angles)
+        return step, math.radians(3.0)
+
+    monkeypatch.setattr(run_schedule, '_simulate_step', fake_step)
+    down = run_schedule._simulate_run(
+        ShortPlanner(), object(), initial, HoopTurn(), 0.0,
+        include_return=False,
+    )
+    assert down is not None
+    assert all(step.phase is not RunPhase.UP for step in down.steps)
+
+    seen_phases.clear()
+    complete = run_schedule._simulate_run(
+        ShortPlanner(), object(), initial, HoopTurn(), 0.0,
+        include_return=True,
+    )
+    assert complete is None
+    assert RunPhase.UP in seen_phases

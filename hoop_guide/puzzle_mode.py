@@ -91,8 +91,8 @@ _MILLIMETERS_PER_METER = 1000.0
 
 # Mode C is fully automatic; other puzzles preserve their existing controls.
 AUTO_SYNC_TIMEOUT = 75.0  # s, maximum time allowed to acquire the point
-B_SEARCH_LEAD = 25.0  # s, time for full feasibility search and approach
-B_PREFLIGHT_DIAGNOSTIC_ONLY = True  # Never send any B motion in this diagnostic build.
+B_SEARCH_LEAD = 35.0  # s, reserve for B phase search and timed approach
+B_PREFLIGHT_DIAGNOSTIC_ONLY = False  # B movement requires a verified preflight.
 B_MAX_APPROACH_LATENESS = 0.25  # s, after this the 5 s window is missed
 B_MAX_PHASE_SHIFT = 0.010  # m, reject a stale preflight before moving
 B_MAX_INITIAL_JOINT_DRIFT = math.radians(1.0)
@@ -360,12 +360,13 @@ class PuzzleMode:
             )
             return
         self._info(
-            "Mode B automatic: preflight approach, 5 s tracking, descent "
-            "and return. No Enter required; c stops before descent."
+            "Mode B automatic: better-branch descent-only preflight, "
+            "5 s tracking, monitored descent and return. "
+            "No Enter required; c stops before descent."
         )
         self._warn(
-            "B preflight checks IK and timing, not all physical collisions "
-            "of the arm, hoop and rotating rod."
+            "B preflight checks the descent, not a guaranteed return "
+            "or physical collisions of the arm, hoop and rotating rod."
         )
         if (self._table_motion is None or
                 abs(self._table_motion.angular_velocity) < 0.02):
@@ -387,8 +388,8 @@ class PuzzleMode:
         self._expected_search_time = search_duration
         if plan is None:
             self._warn(
-                "B preflight found no IK/time-feasible complete approach, "
-                "5 s tracking, descent and return. No motion commanded."
+                "B preflight found no feasible approach, tracking and descent "
+                "with adequate joint margin. No motion commanded."
             )
             return
         if B_PREFLIGHT_DIAGNOSTIC_ONLY:
@@ -405,7 +406,8 @@ class PuzzleMode:
             return
         self._accept_schedule(plan.run, search_duration)
         self._info(
-            f"B preflight accepted: approach arrives at "
+            f"B preflight accepted (descent only; return is monitored "
+            f"at run time): approach arrives at "
             f"{plan.sync_time - self._clock.now():.1f} s from now, "
             f"automatic descent in "
             f"{plan.run.start_time - self._clock.now():.1f} s; "
@@ -1151,12 +1153,16 @@ class PuzzleMode:
                 _describe_turn(step.hoop_turn),
                 [round(math.degrees(angle), 1) for angle in step.joint_angles],
             )
+        run_end = (
+            "back to synchronization point" if schedule.steps[-1].phase
+            is RunPhase.UP else "at rod bottom (return not preflighted)"
+        )
         logger.info(
-            "Simulated run: %d steps, %.2f s from the start back to the"
-            " synchronization point, joint margin %.1f deg, search took"
-            " %.2f s.",
+            "Simulated run: %d steps, %.2f s from the start to %s, "
+            "joint margin %.1f deg, search took %.2f s.",
             len(schedule.steps),
             schedule.steps[-1].arrival_time - schedule.start_time,
+            run_end,
             math.degrees(schedule.joint_margin),
             search_time,
         )
