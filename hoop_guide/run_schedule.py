@@ -15,6 +15,7 @@ error of the prediction or of the step times.
 import dataclasses
 import enum
 import math
+from collections.abc import Callable
 
 import numpy as np
 
@@ -55,7 +56,7 @@ WAITING_HANDLE_ANGLE_STEP = math.radians(60.0)
 """Spacing of the handle angles the hoop may wait with, see
 find_waiting_run_schedules [rad]."""
 
-WAIT_MARGIN = 2.0
+WAIT_MARGIN = 3.0
 """Shortest planned time the hoop stands in the waiting pose before the
 start, for a move to it that takes longer than expected [s]."""
 
@@ -232,6 +233,7 @@ def find_waiting_run_schedules(  # noqa: PLR0913
     now: float,
     earliest_start: float,
     turn_time: float,
+    should_abort: Callable[[], bool] | None = None,
 ) -> tuple[WaitingStart, ...]:
     """Returns the runs that go down with the hoop waiting standing.
 
@@ -264,15 +266,21 @@ def find_waiting_run_schedules(  # noqa: PLR0913
         The runs that go through, the earliest start first.
     """
     search_window = min(turn_time, MAX_WAITING_SEARCH_WINDOW)
+    if should_abort is not None and should_abort():
+        return ()
     rod_points = _get_rod_points_during(planner, now, search_window)
     waiting_starts: list[WaitingStart] = []
     for search_index in range(
         math.floor(search_window / WAITING_SEARCH_STEP) + 1
     ):
+        if should_abort is not None and should_abort():
+            break
         start_time = earliest_start + search_index * WAITING_SEARCH_STEP
         for waiting_turn, waiting_angles in _get_waiting_turns(
-            planner, kinematics, start_time, rod_points
+            planner, kinematics, start_time, rod_points, should_abort
         ):
+            if should_abort is not None and should_abort():
+                break
             lead_time = control.get_lead_time(
                 control.get_move_time(
                     joint_angles, waiting_angles, kinematics.joint_speeds
@@ -291,7 +299,10 @@ def find_waiting_run_schedules(  # noqa: PLR0913
                 waiting_angles,
                 waiting_turn,
                 start_time,
+                should_abort=should_abort,
             )
+            if should_abort is not None and should_abort():
+                break
             if (
                 schedule is not None
                 and schedule.joint_margin >= MIN_JOINT_MARGIN
@@ -329,6 +340,7 @@ def _get_waiting_turns(
     kinematics: Kinematics,
     start_time: float,
     rod_points: Points3D,
+    should_abort: Callable[[], bool] | None = None,
 ) -> list[tuple[HoopTurn, JointConfig]]:
     """Returns the ways the hoop can wait at the synchronization point.
 
@@ -340,6 +352,8 @@ def _get_waiting_turns(
     """
     waiting_turns: list[tuple[HoopTurn, JointConfig]] = []
     for handle_index in range(round(2 * math.pi / WAITING_HANDLE_ANGLE_STEP)):
+        if should_abort is not None and should_abort():
+            break
         hoop_turn = HoopTurn(
             handle_angle=math.remainder(
                 handle_index * WAITING_HANDLE_ANGLE_STEP, 2 * math.pi
@@ -555,6 +569,8 @@ def _simulate_run(
     joint_angles: JointConfig,
     hoop_turn: HoopTurn,
     start_time: float,
+    *,
+    should_abort: Callable[[], bool] | None = None,
 ) -> RunSchedule | None:
     """Simulates the run from start_time down to the bottom.
 
@@ -577,9 +593,13 @@ def _simulate_run(
 
     try:
         for index in range(_SYNC_INDEX + 1, last_index + 1):
+            if should_abort is not None and should_abort():
+                return None
             simulate(RunPhase.DOWN, index)
         wait_end = time + BOTTOM_WAIT
         while time < wait_end:
+            if should_abort is not None and should_abort():
+                return None
             simulate(RunPhase.BOTTOM, last_index)
     except (NoJointConfigError, ValueError):
         return None

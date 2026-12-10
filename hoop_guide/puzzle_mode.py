@@ -3,6 +3,7 @@
 import logging
 import math
 import time
+from collections.abc import Callable
 from types import TracebackType
 from typing import Protocol
 from typing import Self
@@ -27,6 +28,7 @@ from hoop_guide.run_check import get_plate_error
 from hoop_guide.run_schedule import BOTTOM_WAIT
 from hoop_guide.run_schedule import MIN_JOINT_MARGIN
 from hoop_guide.run_schedule import SEARCH_WINDOW
+from hoop_guide.run_schedule import WAIT_MARGIN
 from hoop_guide.run_schedule import RunPhase
 from hoop_guide.run_schedule import RunSchedule
 from hoop_guide.run_schedule import WaitingStart
@@ -87,6 +89,9 @@ MIN_WAITING_SAMPLES = 3
 
 KEY_POLL_PERIOD = 0.02
 """Time between two looks for a key press while the robot stands [s]."""
+
+D_SEARCH_TIME_LIMIT = 60.0
+"""Maximum wall-clock budget for rod D planning after the measurement [s]."""
 
 # Measured on 2026-11-25: with tilts the search took up to 8.3 s on a
 # laptop, the lab computer was about twice slower.
@@ -219,9 +224,9 @@ class PuzzleMode:
     MOVE_TIME_FACTOR plus MOVE_OVERHEAD, and waits until the robot stands
     still.
 
-    The synchronization point of rod D cannot be followed for long. There
-    Enter searches for a start first and the hoop moves at once to where
-    the point is at the start and stands there, see _wait_at_the_start.
+    The synchronization point of rod D cannot be followed for long. It
+    searches automatically for at most 60 s after measuring the table,
+    moves to the waiting pose and stands still until the selected start.
 
     The c key stops the run where it is before the hoop goes down. On the
     rod it and an unreachable point both turn the hoop back out of the rod,
@@ -266,6 +271,7 @@ class PuzzleMode:
         self._table_motion: TableMotion | None = None
         self._plate_samples: tuple[tuple[float, PlatePose], ...] = ()
         self._planned_sent_times: dict[tuple[RunPhase, int], float] = {}
+        self._search_cancelled = False
 
     def run(self, puzzle: Puzzle) -> None:
         """Goes through the rod of the puzzle, until done or stopped.
@@ -412,29 +418,40 @@ class PuzzleMode:
         return schedule.start_time
 
     def _wait_at_the_start(self, planner: RodPlanner) -> RodPlanner | None:
-        """Waits standing at the start of the run, None if stopped.
+        """Automatically plans rod D, then waits at its stationary start.
 
-        For rod D. Enter searches for a start, see _find_waiting_start. The
-        hoop then moves at once to the planned joint angles where the
-        synchronization point is at the start and stands there until it,
-        collecting frames. FINAL_REFINE_LEAD before the start they refine the
-        table motion and move the start, see _refine_start. The c key while
-        waiting, or an arrival after the start, return the robot home.
-
-        Returns:
-            The path to go down, with the refined table motion.
+        The planning budget includes the baseline refinement, simulated
+        runs and re-timing the chosen pose. No robot move is sent until all
+        these checks finish within D_SEARCH_TIME_LIMIT. A stop key can also
+        cancel the search. While waiting, the start phase is refined as in
+        the original implementation.
         """
-        self._info("Press Enter to search for a start, c to stop.")
-        found: tuple[WaitingStart, RodPlanner] | None = None
-        while found is None:
-            key = self._keyboard.poll_key()
-            if key is Key.STOP:
-                self._info("Stopped.")
-                return None
-            if key is Key.ENTER:
-                found = self._find_waiting_start(planner)
-            self._clock.sleep(KEY_POLL_PERIOD)
+        deadline = self._clock.now() + D_SEARCH_TIME_LIMIT
+        self._search_cancelled = False
+        self._info(
+            f"Searching automatically for rod D for at most"
+            f" {D_SEARCH_TIME_LIMIT:.0f} s; press c to cancel."
+        )
+        found = self._find_waiting_start(planner, deadline)
+        if self._search_cancelled:
+            self._info("Stopped before the approach.")
+            return None
+        if found is None or self._clock.now() >= deadline:
+            self._warn(
+                "No feasible rod D start found and validated within"
+                f" the {D_SEARCH_TIME_LIMIT:.0f} s planning budget."
+                " No move commanded."
+            )
+            return None
         waiting_start, planner = found
+        if self._poll_search_stop():
+            self._info("Stopped before the approach.")
+            return None
+        # All planning, including camera refinement, must finish BEFORE
+        # the first motion. Do not send an expired waiting configuration.
+        if self._clock.now() >= deadline:
+            self._warn("Rod D planning expired. No move commanded.")
+            return None
         try:
             self._motion.move_to_joint_config(waiting_start.joint_angles)
         except ValueError as error:
@@ -444,11 +461,20 @@ class PuzzleMode:
         while self._motion.is_in_motion():
             self._clock.sleep(MOTION_POLL_PERIOD)
         start_time = waiting_start.schedule.start_time
-        if self._clock.now() > start_time:
+        time_to_start = start_time - self._clock.now()
+        if time_to_start < 0.0:
             self._warn(
                 f"The hoop reached the waiting pose"
-                f" {self._clock.now() - start_time:.1f} s after the start,"
-                " returning home."
+                f" {-time_to_start:.1f} s after the start, returning home."
+            )
+            self._robot.soft_home()
+            return None
+        if time_to_start < WAIT_MARGIN:
+            self._warn(
+                f"The hoop reached the waiting pose only"
+                f" {time_to_start:.1f} s before the start;"
+                f" at least {WAIT_MARGIN:.0f} s is required."
+                " No descent, returning home."
             )
             self._robot.soft_home()
             return None
@@ -469,6 +495,14 @@ class PuzzleMode:
                 )
             self._clock.sleep(KEY_POLL_PERIOD)
         return planner
+
+    def _poll_search_stop(self) -> bool:
+        """Records a c key pressed during the automatic D search."""
+        if self._search_cancelled:
+            return True
+        if self._keyboard.poll_key() is Key.STOP:
+            self._search_cancelled = True
+        return self._search_cancelled
 
     def _refine_start(
         self,
@@ -507,7 +541,7 @@ class PuzzleMode:
         return planner, start_time + time_shift
 
     def _find_waiting_start(
-        self, planner: RodPlanner
+        self, planner: RodPlanner, deadline: float
     ) -> tuple[WaitingStart, RodPlanner] | None:
         """Searches for a start of rod D, None when there is none in time.
 
@@ -525,9 +559,20 @@ class PuzzleMode:
         Returns:
             The run and the path with the refined table motion.
         """
+        def should_abort() -> bool:
+            return self._clock.now() >= deadline or self._poll_search_stop()
+
+        if should_abort():
+            return None
         planner = self._refine_table_motion(
-            planner, "now", min_baseline=SEARCH_BASELINE
+            planner,
+            "now",
+            min_baseline=SEARCH_BASELINE,
+            deadline=deadline,
+            should_abort=should_abort,
         )
+        if should_abort():
+            return None
         search_start = self._clock.now()
         turn_time = get_turn_time(
             self._table_motion.angular_velocity
@@ -545,15 +590,17 @@ class PuzzleMode:
                 SEARCH_TIME_MARGIN * self._expected_search_time,
             ),
             turn_time=turn_time,
+            should_abort=should_abort,
         )
         search_time = self._clock.now() - search_start
+        if should_abort():
+            return None
         self._expected_search_time = search_time
         if not waiting_starts:
             self._warn(
                 "No run down the rod with the joints"
                 f" {math.degrees(MIN_JOINT_MARGIN):.0f} deg from their limits"
-                " in one turn of the table. Press Enter to search again, c to"
-                " stop."
+                " in one turn of the table."
             )
             return None
         waiting_start = choose_waiting_start(
@@ -562,15 +609,18 @@ class PuzzleMode:
         if waiting_start is None:
             self._warn(
                 f"The search took {search_time:.1f} s, the hoop would not"
-                " reach any start it found in time. Press Enter to search"
-                " again, c to stop."
+                " reach any start it found in time."
             )
             return None
         refined_planner = self._refine_table_motion(
             planner,
             "at the planned start",
             waiting_start.schedule.start_time,
+            deadline=deadline,
+            should_abort=should_abort,
         )
+        if should_abort():
+            return None
         try:
             waiting_start = retime_waiting_start(
                 waiting_start,
@@ -583,8 +633,10 @@ class PuzzleMode:
         except NoJointConfigError as error:
             self._warn(
                 "The waiting pose of the refined table motion is out of reach:"
-                f" {error} Press Enter to search again, c to stop."
+                f" {error}"
             )
+            return None
+        if should_abort():
             return None
         self._accept_schedule(waiting_start.schedule, search_time)
         remaining_time = waiting_start.schedule.start_time - self._clock.now()
@@ -600,6 +652,8 @@ class PuzzleMode:
         check_name: str,
         check_time: float | None = None,
         min_baseline: float = 0.0,
+        deadline: float | None = None,
+        should_abort: Callable[[], bool] | None = None,
     ) -> RodPlanner:
         """Returns the path with the table motion refined from new frames.
 
@@ -624,11 +678,15 @@ class PuzzleMode:
                 " motion is measured over a longer time..."
             )
         new_samples: list[tuple[float, PlatePose]] = []
-        deadline = max(self._clock.now(), baseline_end) + REFINE_TIMEOUT
+        refine_deadline = max(self._clock.now(), baseline_end) + REFINE_TIMEOUT
+        if deadline is not None:
+            refine_deadline = min(refine_deadline, deadline)
         while (
             len(new_samples) < REFINE_SAMPLE_COUNT
             or new_samples[-1][0] < baseline_end
-        ) and self._clock.now() <= deadline:
+        ) and self._clock.now() < refine_deadline:
+            if should_abort is not None and should_abort():
+                break
             self._take_plate_sample(new_samples)
             self._clock.sleep(FRAME_POLL_PERIOD)
         if len(new_samples) < REFINE_SAMPLE_COUNT:
