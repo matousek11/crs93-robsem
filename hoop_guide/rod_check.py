@@ -48,7 +48,6 @@ POLL_PERIOD = 0.02
 """Time between two looks for a frame, a key or the end of a move [s]."""
 
 _SYNC_INDEX = 0
-_FREE_END_INDEX = 1
 _MILLIMETERS_PER_METER = 1000.0
 
 
@@ -135,7 +134,7 @@ class RodCheck:
             ):
                 return
             if not self._move_on_key(
-                planner, _FREE_END_INDEX, "the free end of the rod"
+                planner, planner.free_end_index, "the free end of the rod"
             ):
                 return
             self._info(

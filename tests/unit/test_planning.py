@@ -392,6 +392,29 @@ def test_points_on_the_rod_are_at_most_one_step_apart(puzzle):
 
 
 @pytest.mark.parametrize(
+    ("puzzle", "free_end_index"),
+    [(Puzzle.A1, 1), (Puzzle.C, 1), (Puzzle.D, 2)],
+    ids=["A1", "C", "D"],
+)
+def test_only_rod_d_has_points_between_the_sync_point_and_the_free_end(
+    puzzle, free_end_index
+):
+    assert make_planner(puzzle).free_end_index == free_end_index
+
+
+def test_rod_d_way_from_the_sync_point_to_the_free_end_is_split_evenly():
+    planner = make_planner(Puzzle.D)
+    hoop_poses = planner.update(0.0, 0)[: planner.free_end_index + 1]
+
+    approach = np.array([position(hoop_pose) for hoop_pose in hoop_poses])
+    distances = np.linalg.norm(np.diff(approach, axis=0), axis=1)
+
+    np.testing.assert_allclose(distances, SYNC_DISTANCE / 2)
+    for hoop_pose in hoop_poses:
+        np.testing.assert_allclose(hoop_axis(hoop_pose), (-1.0, 0.0, 0.0))
+
+
+@pytest.mark.parametrize(
     ("puzzle", "path_step"),
     [(Puzzle.A1, PATH_STEP), (Puzzle.C, PATH_STEP), (Puzzle.D, 0.03)],
     ids=["A1", "C", "D"],
@@ -425,7 +448,9 @@ def test_rod_points_run_densely_from_the_free_end_to_the_plate(puzzle):
 
     rod_points = planner.get_rod_points(target_time)
 
-    free_end = position(planner.get_hoop_pose(target_time, 1))
+    free_end = position(
+        planner.get_hoop_pose(target_time, planner.free_end_index)
+    )
     plate = TURNING_TABLE.predict(target_time)
     np.testing.assert_allclose(rod_points[0], free_end, atol=1e-12)
     np.testing.assert_allclose(
@@ -868,21 +893,47 @@ def test_long_step_is_aimed_at_where_the_target_is_when_it_arrives():
     assert step.arrival_time == pytest.approx(lead_time, abs=ARRIVAL_TOLERANCE)
 
 
-def test_step_whose_arrival_does_not_settle_uses_the_last_estimate():
-    # The joints are so slow that every estimate moves the arrival by more
-    # than the tolerance.
-    step, start_angles, kinematics = plan_slow_step(scale=1000.0)
+@pytest.mark.parametrize(
+    "scale",
+    # The target runs away far faster than the slow joints go, or only a bit.
+    [1000.0, 80.0],
+    ids=["far_faster", "a_bit_faster"],
+)
+def test_step_the_robot_cannot_catch_raises(scale):
+    with pytest.raises(NoJointConfigError, match="does not catch path point 1"):
+        plan_slow_step(scale=scale)
 
-    np.testing.assert_allclose(
-        step.hoop_pose,
-        make_planner(table_motion=TURNING_TABLE).get_hoop_pose(
-            step.arrival_time, 1, step.hoop_turn
-        ),
+
+# Joint angle per meter with which the target of SlowKinematics comes toward
+# the robot almost as fast as the slow joints go: MOVE_TIME_FACTOR times the
+# speed of the rod point 0.017 m/s times the scale is about 0.9.
+APPROACHING_SCALE = 44.0  # [rad/m]
+MEETING_TIME = 2.0  # when the rod point reaches the joints of the robot [s]
+
+
+def test_step_toward_an_approaching_target_arrives_where_it_is_aimed():
+    planner = make_planner(table_motion=TURNING_TABLE)
+    kinematics = SlowKinematics(APPROACHING_SCALE)
+    start_angles = kinematics.choose_joint_config(
+        planner.get_hoop_pose(MEETING_TIME, 1), JointConfig(np.zeros(6))
     )
-    np.testing.assert_allclose(
-        step.joint_angles,
-        kinematics.choose_joint_config(step.hoop_pose, start_angles),
+
+    # The far targets of the first aims would be joint flips.
+    step = plan_step(
+        planner,
+        kinematics,
+        1,
+        0.0,
+        start_angles,
+        hoop_turn=HoopTurn(),
+        can_flip=True,
     )
+
+    lead_time = get_lead_time(
+        get_move_time(start_angles, step.joint_angles, kinematics.joint_speeds)
+    )
+    assert 0.0 < step.arrival_time < MEETING_TIME
+    assert step.arrival_time == pytest.approx(lead_time, abs=ARRIVAL_TOLERANCE)
 
 
 # hoop tilt

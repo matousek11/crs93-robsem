@@ -54,6 +54,13 @@ SYNC_DISTANCE = 0.05
 """Distance of the synchronization point from the free end of the rod, along
 the first segment of the rod [m]."""
 
+# In the lab on 2026-12-11 the one step from the synchronization point to
+# the free end of rod D took 2.3 s, 0.6 s less than simulated, and the hoop
+# hit the rod.
+SPLIT_APPROACH_PUZZLES = frozenset({Puzzle.D})
+"""Rods whose way from the synchronization point to the free end has path
+points between, at most path_step apart."""
+
 MAX_JOINT_STEP = math.radians(45.0)
 """Largest change of one joint in one step. A larger one means the joint
 configuration flips and the arm would swing with the hoop on the rod."""
@@ -111,10 +118,20 @@ MAX_ROLL_ANGLE = math.radians(170.0)
 180 deg [rad]."""
 
 ARRIVAL_TOLERANCE = 0.02
-"""Two estimates of the arrival of a step closer than this agree [s]."""
+"""Largest difference between the time a step is aimed at and the time the
+robot arrives by the move time, see plan_step [s]."""
 
-MAX_ARRIVAL_ESTIMATES = 4
-"""Most estimates of the arrival of one step, the last one is used."""
+MAX_ARRIVAL_ESTIMATES = 8
+"""Most estimates of the arrival of one step, see plan_step."""
+
+# The longest step in the lab on 2026-12-11 took 3.5 s.
+MAX_STEP_LEAD_TIME = 10.0
+"""Longest time from sending a step to the robot arriving that plan_step
+looks for [s]."""
+
+_STEP_ROUNDING = 1e-9
+"""Distances this much longer than a whole number of steps take no extra
+step."""
 
 _MIN_HANDLE_LENGTH = 1e-9
 """Below this the direction to the robot base is along the hoop axis."""
@@ -398,10 +415,12 @@ class Planning:
 class RodPlanner:
     """Hoop path along a rod of the rotating plate.
 
-    The path is computed once in the plate frame: points every path_step
-    from the synchronization point down to STOP_HEIGHT, with tangents averaged
-    over three neighbouring points. An update moves the path with the
-    predicted plate pose. The planner keeps no state between updates.
+    The path is computed once in the plate frame: the synchronization point,
+    for SPLIT_APPROACH_PUZZLES evenly spaced points from it to the free end,
+    then points every path_step from the free end down to STOP_HEIGHT, with
+    tangents averaged over three neighbouring points. An update moves the
+    path with the predicted plate pose. The planner keeps no state between
+    updates.
 
     In a hoop pose the z axis is the tangent of the rod, pointing toward the
     plate. The x axis points along the handle, as close to the robot base as
@@ -419,6 +438,7 @@ class RodPlanner:
     Attributes:
         path_step: Distance between neighbouring path points, PATH_STEP or
             the one in ROD_PATH_STEPS [m].
+        free_end_index: Path point at the free end of the rod.
         turn_window: How much more than the nearest turn that goes a turn
             chosen for its joint margin may change, MARGIN_TURN_WINDOW for
             MARGIN_TURN_PUZZLES, else 0, see choose_hoop_turn [rad].
@@ -447,9 +467,21 @@ class RodPlanner:
         points, tangents = _cut_at_stop_height(
             rod_points, _average_neighbours(rod_tangents)
         )
-        sync_point = points[0] - SYNC_DISTANCE * tangents[0]
-        self._points = PlatePoints3D(np.vstack([sync_point, points]))
-        self._tangents = PlateDirections3D(np.vstack([tangents[0], tangents]))
+        approach_count = (
+            math.ceil(SYNC_DISTANCE / self.path_step - _STEP_ROUNDING)
+            if puzzle in SPLIT_APPROACH_PUZZLES
+            else 1
+        )
+        # From the synchronization point to just before the free end.
+        approach_distances = np.linspace(
+            SYNC_DISTANCE, 0.0, approach_count, endpoint=False
+        )
+        approach_points = points[0] - np.outer(approach_distances, tangents[0])
+        self.free_end_index: int = approach_count
+        self._points = PlatePoints3D(np.vstack([approach_points, points]))
+        self._tangents = PlateDirections3D(
+            np.vstack([np.tile(tangents[0], (approach_count, 1)), tangents])
+        )
 
     @property
     def table_motion(self) -> TableMotion:
@@ -621,14 +653,20 @@ def plan_step(  # noqa: PLR0913
     """Plans a step to a path point, sent now and aimed at the arrival.
 
     How long the move takes depends on where it goes, and where it goes on
-    when it arrives. Starting from MOVE_OVERHEAD ahead, the target at the
-    estimated arrival gives the move time and from it a new arrival, until
-    two estimates agree within ARRIVAL_TOLERANCE or MAX_ARRIVAL_ESTIMATES
-    are made. Short steps agree at the second estimate.
+    when it arrives. The lateness of an aim is how much later than it the
+    robot arrives by the move time to the target there, see
+    control.get_lead_time. At MOVE_OVERHEAD after sending it is at least 0.
+    The aims step forward until the robot would be early, then regula falsi
+    between the latest aim it is late for and the earliest it is early for,
+    see _next_aim_time. The first aim whose lateness is within
+    ARRIVAL_TOLERANCE is taken, after MAX_ARRIVAL_ESTIMATES the one closest
+    to it. Short steps take two estimates.
 
-    One estimate was not enough: in the lab on 2026-11-25 the steps in the
-    bend of rod B took 2 to 3 s, the plate turned 0.5 rad meanwhile, and the
-    run fell 3.2 s behind the start search.
+    Repeating the arrival of the target as the next aim was not enough: when
+    the rod turns toward the hoop, the target gets nearer as the aim gets
+    later, and the aims jumped from one side of the arrival to the other. In
+    the lab on 2026-12-11 the first step of rod D was aimed at 2.85 s and
+    took 2.27 s, and the hoop hit the rod.
 
     Args:
         planner: Path of the hoop.
@@ -641,39 +679,105 @@ def plan_step(  # noqa: PLR0913
             for the move from home to the path.
 
     Raises:
-        NoJointConfigError: No hoop turn reaches the point.
+        NoJointConfigError: No hoop turn reaches the point, or no aim within
+            MAX_STEP_LEAD_TIME and MAX_ARRIVAL_ESTIMATES has the robot
+            arrive in time.
         ValueError: The planner cannot give a pose for the point.
     """
 
-    def choose_turn(time: float) -> tuple[HoopTurn, JointConfig]:
-        return choose_hoop_turn(
+    def estimate(aim_time: float) -> _ArrivalEstimate:
+        chosen_turn, target_angles = choose_hoop_turn(
             planner,
             kinematics,
             index,
-            time,
+            aim_time,
             joint_angles,
             previous_turn=hoop_turn,
             can_flip=can_flip,
         )
-
-    arrival_time = sent_time + control.MOVE_OVERHEAD
-    for _ in range(MAX_ARRIVAL_ESTIMATES):
-        chosen_turn, target_angles = choose_turn(arrival_time)
         move_time = control.get_move_time(
             joint_angles, target_angles, kinematics.joint_speeds
         )
-        next_arrival_time = sent_time + control.get_lead_time(move_time)
-        if abs(next_arrival_time - arrival_time) < ARRIVAL_TOLERANCE:
+        return _ArrivalEstimate(
+            aim_time=aim_time,
+            lateness=sent_time + control.get_lead_time(move_time) - aim_time,
+            hoop_turn=chosen_turn,
+            joint_angles=target_angles,
+        )
+
+    estimates = [estimate(sent_time + control.MOVE_OVERHEAD)]
+    while (
+        abs(estimates[-1].lateness) >= ARRIVAL_TOLERANCE
+        and len(estimates) < MAX_ARRIVAL_ESTIMATES
+    ):
+        aim_time = _next_aim_time(estimates)
+        if aim_time - sent_time > MAX_STEP_LEAD_TIME:
             break
-        arrival_time = next_arrival_time
-    else:
-        # The joint angles must reach the pose sent, also with the rod there.
-        chosen_turn, target_angles = choose_turn(arrival_time)
+        estimates.append(estimate(aim_time))
+    best = min(estimates, key=lambda estimate: abs(estimate.lateness))
+    if best.lateness >= ARRIVAL_TOLERANCE and all(
+        estimate.lateness > 0.0 for estimate in estimates
+    ):
+        raise NoJointConfigError(
+            f"The robot does not catch path point {index} within"
+            f" {MAX_STEP_LEAD_TIME:.0f} s or {MAX_ARRIVAL_ESTIMATES}"
+            " estimates of the arrival."
+        )
     return StepPlan(
-        arrival_time=arrival_time,
-        hoop_turn=chosen_turn,
-        hoop_pose=planner.get_hoop_pose(arrival_time, index, chosen_turn),
-        joint_angles=target_angles,
+        arrival_time=best.aim_time,
+        hoop_turn=best.hoop_turn,
+        hoop_pose=planner.get_hoop_pose(best.aim_time, index, best.hoop_turn),
+        joint_angles=best.joint_angles,
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _ArrivalEstimate:
+    """The target of a step for one aim, see plan_step.
+
+    Attributes:
+        aim_time: time.monotonic the target is taken at [s].
+        lateness: How much later than aim_time the robot arrives there [s].
+        hoop_turn: How the hoop is turned at the target.
+        joint_angles: Joint angles of the target [rad].
+    """
+
+    aim_time: float
+    lateness: float
+    hoop_turn: HoopTurn
+    joint_angles: JointConfig
+
+
+def _next_aim_time(estimates: list[_ArrivalEstimate]) -> float:
+    """Returns the next aim of plan_step [s].
+
+    Regula falsi between the latest aim the robot is late for and the
+    earliest it is early for, once there is one. Before that the aim goes
+    to where the line through the last two estimates reaches zero lateness,
+    or, after the first one or when the lateness did not fall, steps by the
+    lateness.
+    """
+    late = max(
+        (estimate for estimate in estimates if estimate.lateness > 0.0),
+        key=lambda estimate: estimate.aim_time,
+    )
+    early_estimates = [
+        estimate for estimate in estimates if estimate.lateness <= 0.0
+    ]
+    if early_estimates:
+        early = min(early_estimates, key=lambda estimate: estimate.aim_time)
+        return late.aim_time + late.lateness * (
+            early.aim_time - late.aim_time
+        ) / (late.lateness - early.lateness)
+    lateness_fall = (
+        estimates[-2].lateness - late.lateness if len(estimates) > 1 else 0.0
+    )
+    if lateness_fall <= 0.0:
+        return late.aim_time + late.lateness
+    previous = estimates[-2]
+    return (
+        late.aim_time
+        + late.lateness * (late.aim_time - previous.aim_time) / lateness_fall
     )
 
 
