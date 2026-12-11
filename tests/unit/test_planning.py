@@ -392,10 +392,10 @@ def test_points_on_the_rod_are_at_most_one_step_apart(puzzle):
 
 @pytest.mark.parametrize(
     ("puzzle", "path_step"),
-    [(Puzzle.A1, PATH_STEP), (Puzzle.C, PATH_STEP), (Puzzle.D, 0.03)],
+    [(Puzzle.A1, PATH_STEP), (Puzzle.C, PATH_STEP), (Puzzle.D, 0.01)],
     ids=["A1", "C", "D"],
 )
-def test_path_step_of_rod_d_is_longer(puzzle, path_step):
+def test_path_step_of_rod_d_differs_from_the_others(puzzle, path_step):
     assert make_planner(puzzle).path_step == pytest.approx(path_step)
 
 

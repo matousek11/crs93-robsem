@@ -34,12 +34,12 @@ Tangents are averaged over three neighbouring points, so this also sets how
 long the hoop takes to turn in a bend of the rod: two steps.
 """
 
-# Decided on 2026-12-01 from the start search of rod D at the lab table
+# On 2026-12-01 rod D got 3 cm from the start search at the lab table
 # position, simulated offline: fewer steps spend less of the 28 s turn of
 # the table on MOVE_OVERHEAD, and together with MARGIN_TURN_WINDOW the joint
 # margin of the chosen run went from 0 to 4.5 and 8.5 deg in the two
-# directions of the table.
-ROD_PATH_STEPS: dict[Puzzle, float] = {Puzzle.D: 0.03}
+# directions of the table. On 2026-12-11 lowered to 1 cm to try in the lab.
+ROD_PATH_STEPS: dict[Puzzle, float] = {Puzzle.D: 0.01}
 """Distance between neighbouring path points of the rods that differ from
 PATH_STEP [m]."""
 
