@@ -24,7 +24,12 @@ from hoop_guide.vision import image_to_plane
 
 PLATE_SIZE = 0.125  # 12.5 cm
 
-PLATE_HEIGHT = 0.07
+# The plate, the sponge and the rotating table are 7 cm high. On 2026-12-02
+# the rod check of rod D saw the rod about 1.5 cm below the hoop center, and
+# the hoop from the manual move seemed up to 2 mm higher above the table
+# than the robot reported, so lowered by 2 mm to try. TODO: verify in the
+# lab with rod D.
+PLATE_HEIGHT = 0.068
 """Height of the plate top surface above the robot base frame origin, the
 surface the robot stands on [m].
 
