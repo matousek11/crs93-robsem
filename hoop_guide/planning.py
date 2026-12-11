@@ -616,7 +616,6 @@ def plan_step(  # noqa: PLR0913
     joint_angles: JointConfig,
     *,
     hoop_turn: HoopTurn,
-    planned_turn: HoopTurn | None = None,
     can_flip: bool = False,
 ) -> StepPlan:
     """Plans a step to a path point, sent now and aimed at the arrival.
@@ -638,42 +637,24 @@ def plan_step(  # noqa: PLR0913
         sent_time: time.monotonic when the step is sent [s].
         joint_angles: Joint angles before the step [rad].
         hoop_turn: How the hoop was turned in the previous step.
-        planned_turn: The only hoop turn tried, the one of the simulated
-            run, None to choose one, see choose_hoop_turn.
         can_flip: True when a joint may change by more than MAX_JOINT_STEP,
             for the move from home to the path.
 
     Raises:
-        NoJointConfigError: No hoop turn reaches the point, or planned_turn
-            does not.
+        NoJointConfigError: No hoop turn reaches the point.
         ValueError: The planner cannot give a pose for the point.
     """
 
     def choose_turn(time: float) -> tuple[HoopTurn, JointConfig]:
-        if planned_turn is None:
-            return choose_hoop_turn(
-                planner,
-                kinematics,
-                index,
-                time,
-                joint_angles,
-                previous_turn=hoop_turn,
-                can_flip=can_flip,
-            )
-        try:
-            return planned_turn, _reach_turned_pose(
-                kinematics,
-                planner.get_hoop_pose(time, index),
-                planner.get_rod_points(time),
-                planned_turn,
-                joint_angles,
-                can_flip=can_flip,
-            )
-        except (NoJointConfigError, JointFlipError) as error:
-            raise NoJointConfigError(
-                f"The planned hoop turn does not reach path point {index}:"
-                f" {error}"
-            ) from error
+        return choose_hoop_turn(
+            planner,
+            kinematics,
+            index,
+            time,
+            joint_angles,
+            previous_turn=hoop_turn,
+            can_flip=can_flip,
+        )
 
     arrival_time = sent_time + control.MOVE_OVERHEAD
     for _ in range(MAX_ARRIVAL_ESTIMATES):
@@ -692,6 +673,60 @@ def plan_step(  # noqa: PLR0913
         arrival_time=arrival_time,
         hoop_turn=chosen_turn,
         hoop_pose=planner.get_hoop_pose(arrival_time, index, chosen_turn),
+        joint_angles=target_angles,
+    )
+
+
+def plan_simulated_step(  # noqa: PLR0913
+    planner: RodPlanner,
+    kinematics: Kinematics,
+    index: int,
+    arrival_time: float,
+    joint_angles: JointConfig,
+    *,
+    hoop_turn: HoopTurn,
+) -> StepPlan:
+    """Plans a step of a simulated run, with its hoop turn and arrival.
+
+    Nothing is estimated, so a real step goes where the simulated one went.
+    In the lab on 2026-12-11 the first step of rod D took 1.7 or 2.5 s by
+    plan_step from about the same joint angles: joint 2 could only just
+    follow the turning rod, so the estimates of the arrival agreed at many
+    times and the real run arrived 0.8 s before the simulated one.
+
+    Args:
+        planner: Path of the hoop.
+        kinematics: Joint configurations of the robot.
+        index: Path point to move to.
+        arrival_time: time.monotonic when the robot arrives, the simulated
+            one plus how late the step is sent [s].
+        joint_angles: Joint angles before the step [rad].
+        hoop_turn: How the hoop is turned in the simulated step.
+
+    Raises:
+        NoJointConfigError: The hoop turn does not reach the point, or a
+            joint would change by more than MAX_JOINT_STEP.
+        ValueError: The planner cannot give a pose for the point.
+    """
+    hoop_pose = planner.get_hoop_pose(arrival_time, index)
+    try:
+        target_angles = _reach_turned_pose(
+            kinematics,
+            hoop_pose,
+            planner.get_rod_points(arrival_time),
+            hoop_turn,
+            joint_angles,
+            can_flip=False,
+        )
+    except JointFlipError as error:
+        raise NoJointConfigError(
+            f"The simulated hoop turn does not reach path point {index}:"
+            f" {error}"
+        ) from error
+    return StepPlan(
+        arrival_time=arrival_time,
+        hoop_turn=hoop_turn,
+        hoop_pose=planner.get_hoop_pose(arrival_time, index, hoop_turn),
         joint_angles=target_angles,
     )
 

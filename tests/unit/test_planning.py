@@ -34,6 +34,7 @@ from hoop_guide.planning import check_joint_step
 from hoop_guide.planning import check_wrist_bend
 from hoop_guide.planning import choose_hoop_turn
 from hoop_guide.planning import get_step_margin
+from hoop_guide.planning import plan_simulated_step
 from hoop_guide.planning import plan_step
 from hoop_guide.planning import turn_hoop
 from hoop_guide.plate import PlatePose
@@ -1022,50 +1023,68 @@ def test_rod_d_move_from_home_takes_the_nearest_turn():
     assert turn.handle_angle == pytest.approx(0.0)
 
 
-def test_rod_d_step_with_a_planned_turn_keeps_it_over_one_with_more_margin():
-    planned_turn = HoopTurn(handle_angle=-HANDLE_ANGLE_STEP)
+def test_simulated_step_keeps_its_turn_over_one_with_more_margin():
+    hoop_turn = HoopTurn(handle_angle=-HANDLE_ANGLE_STEP)
 
-    step = plan_step(
+    step = plan_simulated_step(
         make_planner(Puzzle.D),
         FakeKinematics(wrist_bend=bend_grows_with_handle_angle()),
         1,
         0.0,
         JointConfig(np.r_[0.0, 1.0, 0.0, 0.0, START_WRIST_BEND, 0.0]),
-        hoop_turn=HoopTurn(),
-        planned_turn=planned_turn,
+        hoop_turn=hoop_turn,
     )
 
-    assert step.hoop_turn == planned_turn
+    assert step.hoop_turn == hoop_turn
 
 
-def test_planned_turn_that_does_not_reach_raises_without_trying_others():
+def test_simulated_step_aims_at_its_arrival_without_estimating_it():
+    planner = make_planner(table_motion=TURNING_TABLE)
+    hoop_turn = HoopTurn(handle_angle=HANDLE_ANGLE_STEP)
+    # Fast fake joints, plan_step would arrive MOVE_OVERHEAD after sending.
+    arrival_time = 2.0
+
+    step = plan_simulated_step(
+        planner,
+        FakeKinematics(),
+        1,
+        arrival_time,
+        angles_toward_base(),
+        hoop_turn=hoop_turn,
+    )
+
+    assert step.arrival_time == pytest.approx(arrival_time)
+    np.testing.assert_allclose(
+        step.hoop_pose, planner.get_hoop_pose(arrival_time, 1, hoop_turn)
+    )
+
+
+def test_simulated_turn_that_does_not_reach_raises_without_trying_others():
     kinematics = FakeKinematics(lambda pose: False)
 
-    with pytest.raises(NoJointConfigError, match="planned hoop turn.*point 3"):
-        plan_step(
+    with pytest.raises(NoJointConfigError, match="No joint configuration"):
+        plan_simulated_step(
             make_planner(),
             kinematics,
             3,
             0.0,
             angles_toward_base(),
             hoop_turn=HoopTurn(),
-            planned_turn=HoopTurn(),
         )
     assert len(kinematics.tried_handles) == 1
 
 
-def test_planned_turn_with_a_joint_flip_raises():
+def test_simulated_turn_with_a_joint_flip_raises():
     flipped_angles = JointConfig(-angles_toward_base())
 
-    with pytest.raises(NoJointConfigError, match="would turn"):
-        plan_step(
+    with pytest.raises(NoJointConfigError, match="simulated hoop turn.*would"):
+        plan_simulated_step(
             make_planner(),
             FakeKinematics(),
             3,
             0.0,
             flipped_angles,
             hoop_turn=HoopTurn(),
-            planned_turn=HoopTurn(),
         )
 
 

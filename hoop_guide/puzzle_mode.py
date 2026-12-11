@@ -16,6 +16,8 @@ from hoop_guide.planning import HoopTurn
 from hoop_guide.planning import Kinematics
 from hoop_guide.planning import NoJointConfigError
 from hoop_guide.planning import RodPlanner
+from hoop_guide.planning import StepPlan
+from hoop_guide.planning import plan_simulated_step
 from hoop_guide.planning import plan_step
 from hoop_guide.plate import PLATE_HEIGHT
 from hoop_guide.plate import PlatePose
@@ -815,11 +817,14 @@ class PuzzleMode:
     ) -> None:
         """Moves the hoop to a path point predicted for its arrival.
 
-        On the rod the step takes the hoop turn of the simulated step while
-        the run is sent within TIME_MARGIN of the simulated one, the start
-        search checked the turn only that long around the arrival. Once a
-        step is sent later or earlier, or its planned turn does not reach
-        the point, the turn is chosen in this and every later step, see
+        On the rod the step goes as the simulated one, with its hoop turn
+        and arrival (plan_simulated_step). A step that would be sent before
+        the simulated one waits for it: the hoop stands where the rod is at
+        the simulated arrival and the rod comes to it. Once a step is sent
+        more than TIME_MARGIN after the simulated one, the start search
+        checked the turn only that long around the arrival, or the
+        simulated turn does not reach the point, the step is planned by
+        plan_step in this and every later step, the turn chosen by
         choose_hoop_turn. In the lab on 2026-12-11 the real runs of rod D
         chose other turns than the simulated ones from the first or third
         step on and ended where no turn reached the next point.
@@ -838,25 +843,30 @@ class PuzzleMode:
                 is sent.
             ValueError: The planner cannot give a pose for the point.
         """
-        sent_time = self._clock.now()
         planned_step = self._pop_planned_step(phase, index)
-        planned_turn = self._get_planned_turn(planned_step, sent_time)
+        if planned_step is not None and self._is_following_plan:
+            self._wait_until(planned_step.sent_time)
+        sent_time = self._clock.now()
         joint_angles = self._motion.get_joint_angles()
-        try:
-            step = plan_step(
-                planner,
-                self._motion,
-                index,
-                sent_time,
-                joint_angles,
-                hoop_turn=self._hoop_turn,
-                planned_turn=planned_turn,
-                can_flip=can_flip,
-            )
-        except NoJointConfigError as error:
-            if planned_turn is None:
-                raise
-            self._leave_plan(f"{error}")
+        step: StepPlan | None = None
+        if planned_step is not None and self._is_on_time(
+            planned_step, sent_time
+        ):
+            try:
+                step = plan_simulated_step(
+                    planner,
+                    self._motion,
+                    index,
+                    planned_step.arrival_time
+                    + sent_time
+                    - planned_step.sent_time,
+                    joint_angles,
+                    hoop_turn=planned_step.hoop_turn,
+                )
+            except NoJointConfigError as error:
+                self._leave_plan(f"{error}")
+        is_following = step is not None
+        if step is None:
             step = plan_step(
                 planner,
                 self._motion,
@@ -876,7 +886,7 @@ class PuzzleMode:
             index,
             step.arrival_time - sent_time,
             self._clock.now() - sent_time,
-            "planned" if planned_turn is not None else "chosen",
+            "planned" if is_following else "chosen",
             _describe_turn(step.hoop_turn),
             [round(math.degrees(angle), 1) for angle in step.joint_angles],
         )
@@ -900,24 +910,30 @@ class PuzzleMode:
             return None
         return self._planned_steps.popleft()
 
-    def _get_planned_turn(
-        self, planned_step: SimulatedStep | None, sent_time: float
-    ) -> HoopTurn | None:
-        """Returns the hoop turn of the simulated step, None to choose one.
+    def _is_on_time(
+        self, planned_step: SimulatedStep, sent_time: float
+    ) -> bool:
+        """Returns True when the run still follows the simulated one.
 
-        Leaves the plan when the step is sent more than TIME_MARGIN from
-        the simulated one.
+        Leaves the plan when the step is sent more than TIME_MARGIN after
+        the simulated one. An earlier step waits for it, see _step.
         """
-        if planned_step is None or not self._is_following_plan:
-            return None
+        if not self._is_following_plan:
+            return False
         lag = sent_time - planned_step.sent_time
-        if abs(lag) > TIME_MARGIN:
+        if lag > TIME_MARGIN:
             self._leave_plan(
                 f"step to path point {planned_step.index} sent {lag:+.2f} s"
                 " against the simulation"
             )
-            return None
-        return planned_step.hoop_turn
+            return False
+        return True
+
+    def _wait_until(self, wait_end: float) -> None:
+        """Waits until time.monotonic reaches wait_end [s]."""
+        remaining_time = wait_end - self._clock.now()
+        if remaining_time > 0.0:
+            self._clock.sleep(remaining_time)
 
     def _leave_plan(self, reason: str) -> None:
         """Chooses the hoop turns from now on, see _step."""

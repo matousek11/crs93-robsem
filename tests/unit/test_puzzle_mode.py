@@ -657,6 +657,30 @@ def test_rod_d_run_behind_the_simulation_chooses_the_hoop_turns(caplog):
     assert run.robot.home_count == 1
 
 
+class FastMotion(FakeMotion):
+    """Robot whose every move takes half as long as the simulated one."""
+
+    def move_to_joint_config(self, joint_config):
+        super().move_to_joint_config(joint_config)
+        self._remaining_checks = MOVING_CHECKS // 2
+
+
+def test_rod_d_run_ahead_of_the_simulation_waits_for_it(caplog):
+    with caplog.at_level("INFO", logger="hoop_guide.puzzle_mode"):
+        run = run_rod_d(
+            timed_keys=[(ENTER_TIME, Key.ENTER)], motion_class=FastMotion
+        )
+
+    checks = [
+        r.getMessage()
+        for r in caplog.records
+        if r.getMessage().startswith("Check down")
+    ]
+    assert checks
+    assert all("sent +0.00 s against the simulation" in m for m in checks)
+    assert not any("Leaving the simulated run" in m for m in run.reporter.infos)
+
+
 class FirstStepChoiceFails(FakeMotion):
     """Robot whose first choice of joints after the move to the waiting pose
     of rod D fails, the planned turn of the first step on the rod."""
@@ -676,7 +700,7 @@ def test_rod_d_planned_turn_out_of_reach_chooses_another_and_goes_on():
     )
 
     assert any(
-        "Leaving the simulated run, The planned hoop turn" in m
+        "Leaving the simulated run, No joint configuration" in m
         for m in run.reporter.infos
     )
     assert min(run.motion.heights()) == pytest.approx(BOTTOM_HEIGHT)
