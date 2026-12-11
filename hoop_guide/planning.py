@@ -34,12 +34,14 @@ Tangents are averaged over three neighbouring points, so this also sets how
 long the hoop takes to turn in a bend of the rod: two steps.
 """
 
-# On 2026-12-01 rod D got 3 cm from the start search at the lab table
+# Decided on 2026-12-01 from the start search of rod D at the lab table
 # position, simulated offline: fewer steps spend less of the 28 s turn of
 # the table on MOVE_OVERHEAD, and together with MARGIN_TURN_WINDOW the joint
 # margin of the chosen run went from 0 to 4.5 and 8.5 deg in the two
-# directions of the table. On 2026-12-11 lowered to 1 cm to try in the lab.
-ROD_PATH_STEPS: dict[Puzzle, float] = {Puzzle.D: 0.01}
+# directions of the table. 1 cm tried in the lab on 2026-12-11: the handle
+# turned by the whole window every step and both runs ended where no turn
+# reached the next point.
+ROD_PATH_STEPS: dict[Puzzle, float] = {Puzzle.D: 0.03}
 """Distance between neighbouring path points of the rods that differ from
 PATH_STEP [m]."""
 
@@ -614,6 +616,7 @@ def plan_step(  # noqa: PLR0913
     joint_angles: JointConfig,
     *,
     hoop_turn: HoopTurn,
+    planned_turn: HoopTurn | None = None,
     can_flip: bool = False,
 ) -> StepPlan:
     """Plans a step to a path point, sent now and aimed at the arrival.
@@ -635,24 +638,46 @@ def plan_step(  # noqa: PLR0913
         sent_time: time.monotonic when the step is sent [s].
         joint_angles: Joint angles before the step [rad].
         hoop_turn: How the hoop was turned in the previous step.
+        planned_turn: The only hoop turn tried, the one of the simulated
+            run, None to choose one, see choose_hoop_turn.
         can_flip: True when a joint may change by more than MAX_JOINT_STEP,
             for the move from home to the path.
 
     Raises:
-        NoJointConfigError: No hoop turn reaches the point.
+        NoJointConfigError: No hoop turn reaches the point, or planned_turn
+            does not.
         ValueError: The planner cannot give a pose for the point.
     """
+
+    def choose_turn(time: float) -> tuple[HoopTurn, JointConfig]:
+        if planned_turn is None:
+            return choose_hoop_turn(
+                planner,
+                kinematics,
+                index,
+                time,
+                joint_angles,
+                previous_turn=hoop_turn,
+                can_flip=can_flip,
+            )
+        try:
+            return planned_turn, _reach_turned_pose(
+                kinematics,
+                planner.get_hoop_pose(time, index),
+                planner.get_rod_points(time),
+                planned_turn,
+                joint_angles,
+                can_flip=can_flip,
+            )
+        except (NoJointConfigError, JointFlipError) as error:
+            raise NoJointConfigError(
+                f"The planned hoop turn does not reach path point {index}:"
+                f" {error}"
+            ) from error
+
     arrival_time = sent_time + control.MOVE_OVERHEAD
     for _ in range(MAX_ARRIVAL_ESTIMATES):
-        chosen_turn, target_angles = choose_hoop_turn(
-            planner,
-            kinematics,
-            index,
-            arrival_time,
-            joint_angles,
-            previous_turn=hoop_turn,
-            can_flip=can_flip,
-        )
+        chosen_turn, target_angles = choose_turn(arrival_time)
         move_time = control.get_move_time(
             joint_angles, target_angles, kinematics.joint_speeds
         )
@@ -662,15 +687,7 @@ def plan_step(  # noqa: PLR0913
         arrival_time = next_arrival_time
     else:
         # The joint angles must reach the pose sent, also with the rod there.
-        chosen_turn, target_angles = choose_hoop_turn(
-            planner,
-            kinematics,
-            index,
-            arrival_time,
-            joint_angles,
-            previous_turn=hoop_turn,
-            can_flip=can_flip,
-        )
+        chosen_turn, target_angles = choose_turn(arrival_time)
     return StepPlan(
         arrival_time=arrival_time,
         hoop_turn=chosen_turn,
@@ -743,12 +760,14 @@ def choose_hoop_turn(  # noqa: PLR0913
         if nearest_change is not None and change > nearest_change + turn_window:
             break
         try:
-            target_angles = kinematics.choose_joint_config(
-                turn_hoop(hoop_pose, hoop_turn), joint_angles, rod_points
+            target_angles = _reach_turned_pose(
+                kinematics,
+                hoop_pose,
+                rod_points,
+                hoop_turn,
+                joint_angles,
+                can_flip=can_flip,
             )
-            check_wrist_bend(target_angles)
-            if not can_flip:
-                check_joint_step(joint_angles, target_angles)
         except (NoJointConfigError, JointFlipError) as error:
             last_error = error
             continue
@@ -767,6 +786,32 @@ def choose_hoop_turn(  # noqa: PLR0913
             f"No hoop turn reaches path point {index}: {last_error}"
         )
     return best[1], best[2]
+
+
+def _reach_turned_pose(  # noqa: PLR0913
+    kinematics: Kinematics,
+    hoop_pose: Pose,
+    rod_points: Points3D,
+    hoop_turn: HoopTurn,
+    joint_angles: JointConfig,
+    *,
+    can_flip: bool,
+) -> JointConfig:
+    """Returns the joint angles that reach the hoop pose with the turn.
+
+    Raises:
+        NoJointConfigError: No joint configuration reaches the turned pose,
+            or the wrist would be near its singularity.
+        JointFlipError: A joint would change by more than MAX_JOINT_STEP and
+            can_flip is False.
+    """
+    target_angles = kinematics.choose_joint_config(
+        turn_hoop(hoop_pose, hoop_turn), joint_angles, rod_points
+    )
+    check_wrist_bend(target_angles)
+    if not can_flip:
+        check_joint_step(joint_angles, target_angles)
+    return target_angles
 
 
 def _nearest_turns_first(

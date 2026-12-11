@@ -44,10 +44,10 @@ FRAME_PERIOD = 0.1  # [s]
 ROTATION_CENTER = (0.40, 0.03)  # [m]
 ROTATION_RADIUS = 0.06  # [m]
 ANGULAR_VELOCITY = 0.2  # [rad/s]
-# Each step takes 15 * MOTION_POLL_PERIOD = 0.3 s, about as long as a step of
-# the start search with the fast fake joints: MOVE_OVERHEAD plus the ready
-# flag delay.
-MOVING_CHECKS = 15
+# Each step takes 19 * MOTION_POLL_PERIOD = 0.38 s, as long as a step of the
+# start search with the fast fake joints: MOVE_OVERHEAD plus the ready flag
+# delay and STEP_CHECK_TIME, so the run keeps to the simulated one.
+MOVING_CHECKS = 19
 SYNC_HEIGHT = PLATE_HEIGHT + 0.2 + SYNC_DISTANCE
 BOTTOM_HEIGHT = PLATE_HEIGHT + STOP_HEIGHT
 # One turn of the table after 8 s, so the plate is where the tests expect
@@ -613,6 +613,75 @@ def test_every_step_on_the_rod_is_checked_in_the_log(caplog):
     assert all("mm off the rod" in m for m in checks)
     assert any("against the simulation" in m for m in checks)
     assert any("off the prediction" in m for m in checks)
+
+
+def step_messages(caplog):
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.getMessage().startswith("Step to path point")
+    ]
+
+
+def test_rod_d_steps_on_the_rod_take_the_planned_hoop_turns(caplog):
+    with caplog.at_level("INFO", logger="hoop_guide.puzzle_mode"):
+        run = run_rod_d(timed_keys=[(ENTER_TIME, Key.ENTER)])
+
+    first_on_rod = next(
+        m for m in step_messages(caplog) if m.startswith("Step to path point 1")
+    )
+    assert "planned" in first_on_rod
+    assert not any("Leaving the simulated run" in m for m in run.reporter.infos)
+
+
+class SlowMotion(FakeMotion):
+    """Robot whose every move takes twice as long as the simulated one."""
+
+    def move_to_joint_config(self, joint_config):
+        super().move_to_joint_config(joint_config)
+        self._remaining_checks = 2 * MOVING_CHECKS
+
+
+def test_rod_d_run_behind_the_simulation_chooses_the_hoop_turns(caplog):
+    with caplog.at_level("INFO", logger="hoop_guide.puzzle_mode"):
+        run = run_rod_d(
+            timed_keys=[(ENTER_TIME, Key.ENTER)], motion_class=SlowMotion
+        )
+
+    leaving = [
+        m for m in run.reporter.infos if "Leaving the simulated run" in m
+    ]
+    assert len(leaving) == 1
+    assert "against the simulation" in leaving[0]
+    assert "chosen" in step_messages(caplog)[-1]
+    assert run.robot.home_count == 1
+
+
+class FirstStepChoiceFails(FakeMotion):
+    """Robot whose first choice of joints after the move to the waiting pose
+    of rod D fails, the planned turn of the first step on the rod."""
+
+    has_failed = False
+
+    def choose_joint_config(self, hoop_pose, joint_angles, rod_points=None):
+        if len(self.moves) == 1 and not self.has_failed:
+            self.has_failed = True
+            raise NoJointConfigError("No joint configuration.")
+        return super().choose_joint_config(hoop_pose, joint_angles, rod_points)
+
+
+def test_rod_d_planned_turn_out_of_reach_chooses_another_and_goes_on():
+    run = run_rod_d(
+        timed_keys=[(ENTER_TIME, Key.ENTER)], motion_class=FirstStepChoiceFails
+    )
+
+    assert any(
+        "Leaving the simulated run, The planned hoop turn" in m
+        for m in run.reporter.infos
+    )
+    assert min(run.motion.heights()) == pytest.approx(BOTTOM_HEIGHT)
+    assert run.reporter.warnings == []
+    assert run.robot.home_count == 1
 
 
 @pytest.mark.parametrize(

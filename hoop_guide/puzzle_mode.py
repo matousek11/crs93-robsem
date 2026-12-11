@@ -1,5 +1,7 @@
 """Run of one puzzle: the hoop goes through the rod of the rotating plate."""
 
+import collections
+import dataclasses
 import logging
 import math
 import time
@@ -27,8 +29,10 @@ from hoop_guide.run_check import get_plate_error
 from hoop_guide.run_schedule import BOTTOM_WAIT
 from hoop_guide.run_schedule import MIN_JOINT_MARGIN
 from hoop_guide.run_schedule import SEARCH_WINDOW
+from hoop_guide.run_schedule import TIME_MARGIN
 from hoop_guide.run_schedule import RunPhase
 from hoop_guide.run_schedule import RunSchedule
+from hoop_guide.run_schedule import SimulatedStep
 from hoop_guide.run_schedule import WaitingStart
 from hoop_guide.run_schedule import choose_waiting_start
 from hoop_guide.run_schedule import find_run_schedule
@@ -265,7 +269,10 @@ class PuzzleMode:
         self._expected_search_time = INITIAL_SEARCH_TIME
         self._table_motion: TableMotion | None = None
         self._plate_samples: tuple[tuple[float, PlatePose], ...] = ()
-        self._planned_sent_times: dict[tuple[RunPhase, int], float] = {}
+        self._planned_steps: collections.deque[SimulatedStep] = (
+            collections.deque()
+        )
+        self._is_following_plan = False
 
     def run(self, puzzle: Puzzle) -> None:
         """Goes through the rod of the puzzle, until done or stopped.
@@ -286,7 +293,7 @@ class PuzzleMode:
             if table_motion is None:
                 return
             self._table_motion = table_motion
-            self._planned_sent_times = {}
+            self._planned_steps.clear()
             planner = RodPlanner(puzzle, table_motion, plate_height)
             if puzzle is Puzzle.D:
                 started_planner = self._wait_at_the_start(planner)
@@ -500,10 +507,14 @@ class PuzzleMode:
         time_shift = get_heading_time_shift(
             planned_motion, planner.table_motion, start_time
         )
-        self._planned_sent_times = {
-            key: sent_time + time_shift
-            for key, sent_time in self._planned_sent_times.items()
-        }
+        self._planned_steps = collections.deque(
+            dataclasses.replace(
+                step,
+                sent_time=step.sent_time + time_shift,
+                arrival_time=step.arrival_time + time_shift,
+            )
+            for step in self._planned_steps
+        )
         return planner, start_time + time_shift
 
     def _find_waiting_start(
@@ -704,16 +715,14 @@ class PuzzleMode:
     def _accept_schedule(
         self, schedule: RunSchedule, search_time: float
     ) -> None:
-        """Logs the simulated steps and keeps their send times.
+        """Logs the simulated steps and keeps them for the real run.
 
-        The real steps on the rod are compared with them, see _log_check.
+        The real steps on the rod take their hoop turns, see _step, and are
+        compared with them, see _log_check.
         """
         self._log_schedule(schedule, search_time)
-        self._planned_sent_times = {}
-        for step in schedule.steps:
-            self._planned_sent_times.setdefault(
-                (step.phase, step.index), step.sent_time
-            )
+        self._planned_steps = collections.deque(schedule.steps)
+        self._is_following_plan = True
 
     def _log_schedule(self, schedule: RunSchedule, search_time: float) -> None:
         """Writes the simulated steps of a run to the log."""
@@ -806,6 +815,15 @@ class PuzzleMode:
     ) -> None:
         """Moves the hoop to a path point predicted for its arrival.
 
+        On the rod the step takes the hoop turn of the simulated step while
+        the run is sent within TIME_MARGIN of the simulated one, the start
+        search checked the turn only that long around the arrival. Once a
+        step is sent later or earlier, or its planned turn does not reach
+        the point, the turn is chosen in this and every later step, see
+        choose_hoop_turn. In the lab on 2026-12-11 the real runs of rod D
+        chose other turns than the simulated ones from the first or third
+        step on and ended where no turn reached the next point.
+
         Args:
             planner: Path of the hoop.
             index: Path point to move to.
@@ -821,30 +839,93 @@ class PuzzleMode:
             ValueError: The planner cannot give a pose for the point.
         """
         sent_time = self._clock.now()
-        step = plan_step(
-            planner,
-            self._motion,
-            index,
-            sent_time,
-            self._motion.get_joint_angles(),
-            hoop_turn=self._hoop_turn,
-            can_flip=can_flip,
-        )
+        planned_step = self._pop_planned_step(phase, index)
+        planned_turn = self._get_planned_turn(planned_step, sent_time)
+        joint_angles = self._motion.get_joint_angles()
+        try:
+            step = plan_step(
+                planner,
+                self._motion,
+                index,
+                sent_time,
+                joint_angles,
+                hoop_turn=self._hoop_turn,
+                planned_turn=planned_turn,
+                can_flip=can_flip,
+            )
+        except NoJointConfigError as error:
+            if planned_turn is None:
+                raise
+            self._leave_plan(f"{error}")
+            step = plan_step(
+                planner,
+                self._motion,
+                index,
+                sent_time,
+                joint_angles,
+                hoop_turn=self._hoop_turn,
+                can_flip=can_flip,
+            )
         self._hoop_turn = step.hoop_turn
         self._motion.move_to_joint_config(step.joint_angles)
         while self._motion.is_in_motion():
             self._clock.sleep(MOTION_POLL_PERIOD)
         logger.info(
-            "Step to path point %d: expected %.3f s, took %.3f s, %s, joints"
-            " %s deg.",
+            "Step to path point %d: expected %.3f s, took %.3f s, %s %s,"
+            " joints %s deg.",
             index,
             step.arrival_time - sent_time,
             self._clock.now() - sent_time,
+            "planned" if planned_turn is not None else "chosen",
             _describe_turn(step.hoop_turn),
             [round(math.degrees(angle), 1) for angle in step.joint_angles],
         )
         if phase is not None:
-            self._log_check(planner, index, phase, sent_time)
+            self._log_check(
+                planner,
+                index,
+                phase,
+                sent_time,
+                None if planned_step is None else planned_step.sent_time,
+            )
+
+    def _pop_planned_step(
+        self, phase: RunPhase | None, index: int
+    ) -> SimulatedStep | None:
+        """Returns the next simulated step if it is this one, None if not."""
+        if not self._planned_steps:
+            return None
+        planned_step = self._planned_steps[0]
+        if (planned_step.phase, planned_step.index) != (phase, index):
+            return None
+        return self._planned_steps.popleft()
+
+    def _get_planned_turn(
+        self, planned_step: SimulatedStep | None, sent_time: float
+    ) -> HoopTurn | None:
+        """Returns the hoop turn of the simulated step, None to choose one.
+
+        Leaves the plan when the step is sent more than TIME_MARGIN from
+        the simulated one.
+        """
+        if planned_step is None or not self._is_following_plan:
+            return None
+        lag = sent_time - planned_step.sent_time
+        if abs(lag) > TIME_MARGIN:
+            self._leave_plan(
+                f"step to path point {planned_step.index} sent {lag:+.2f} s"
+                " against the simulation"
+            )
+            return None
+        return planned_step.hoop_turn
+
+    def _leave_plan(self, reason: str) -> None:
+        """Chooses the hoop turns from now on, see _step."""
+        self._is_following_plan = False
+        self._info(
+            f"Leaving the simulated run, {reason}. The hoop turn is chosen"
+            " from now on."
+        )
 
     def _log_check(
         self,
@@ -852,6 +933,7 @@ class PuzzleMode:
         index: int,
         phase: RunPhase,
         sent_time: float,
+        planned_sent_time: float | None,
     ) -> None:
         """Writes how far the arrived step is from the predictions.
 
@@ -874,7 +956,6 @@ class PuzzleMode:
                 float(rod_velocity[2]),
             ),
         )
-        planned_sent_time = self._planned_sent_times.pop((phase, index), None)
         timing = (
             "no simulated step"
             if planned_sent_time is None

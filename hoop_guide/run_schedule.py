@@ -71,6 +71,12 @@ the simulation reaches it [s]."""
 READY_FLAG_DELAY = 0.0
 """Time from the robot arriving to the controller reporting it ready [s]."""
 
+# In the lab on 2026-12-11 the check of every step on rod D took 52 ms, the
+# real run fell 0.05 s a step behind the simulated one, 0.7 s in 11 steps.
+STEP_CHECK_TIME = 0.05
+"""Time from the arrival of a step on the rod to the next one being sent,
+spent on the check in the log, see PuzzleMode._log_check [s]."""
+
 # The search of rod D took 105 s on the lab computer on 2026-12-01, 7 times
 # longer than on a laptop, and the plate was 15 deg off its prediction at
 # the start, which came about 130 s after the measurement. Simulated offline
@@ -572,7 +578,7 @@ def _simulate_run(
         )
         steps.append(step)
         margin = min(margin, step_margin)
-        time = step.arrival_time + READY_FLAG_DELAY
+        time = step.arrival_time + READY_FLAG_DELAY + STEP_CHECK_TIME
         angles, turn = step.joint_angles, step.hoop_turn
 
     try:

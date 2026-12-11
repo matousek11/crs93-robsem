@@ -392,7 +392,7 @@ def test_points_on_the_rod_are_at_most_one_step_apart(puzzle):
 
 @pytest.mark.parametrize(
     ("puzzle", "path_step"),
-    [(Puzzle.A1, PATH_STEP), (Puzzle.C, PATH_STEP), (Puzzle.D, 0.01)],
+    [(Puzzle.A1, PATH_STEP), (Puzzle.C, PATH_STEP), (Puzzle.D, 0.03)],
     ids=["A1", "C", "D"],
 )
 def test_path_step_of_rod_d_differs_from_the_others(puzzle, path_step):
@@ -1020,6 +1020,53 @@ def test_rod_d_move_from_home_takes_the_nearest_turn():
     )
 
     assert turn.handle_angle == pytest.approx(0.0)
+
+
+def test_rod_d_step_with_a_planned_turn_keeps_it_over_one_with_more_margin():
+    planned_turn = HoopTurn(handle_angle=-HANDLE_ANGLE_STEP)
+
+    step = plan_step(
+        make_planner(Puzzle.D),
+        FakeKinematics(wrist_bend=bend_grows_with_handle_angle()),
+        1,
+        0.0,
+        JointConfig(np.r_[0.0, 1.0, 0.0, 0.0, START_WRIST_BEND, 0.0]),
+        hoop_turn=HoopTurn(),
+        planned_turn=planned_turn,
+    )
+
+    assert step.hoop_turn == planned_turn
+
+
+def test_planned_turn_that_does_not_reach_raises_without_trying_others():
+    kinematics = FakeKinematics(lambda pose: False)
+
+    with pytest.raises(NoJointConfigError, match="planned hoop turn.*point 3"):
+        plan_step(
+            make_planner(),
+            kinematics,
+            3,
+            0.0,
+            angles_toward_base(),
+            hoop_turn=HoopTurn(),
+            planned_turn=HoopTurn(),
+        )
+    assert len(kinematics.tried_handles) == 1
+
+
+def test_planned_turn_with_a_joint_flip_raises():
+    flipped_angles = JointConfig(-angles_toward_base())
+
+    with pytest.raises(NoJointConfigError, match="would turn"):
+        plan_step(
+            make_planner(),
+            FakeKinematics(),
+            3,
+            0.0,
+            flipped_angles,
+            hoop_turn=HoopTurn(),
+            planned_turn=HoopTurn(),
+        )
 
 
 def test_step_margin_is_what_is_left_of_the_largest_joint_step():
