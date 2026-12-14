@@ -89,6 +89,32 @@ To compare the simulation with the real run, the log also has:
 
 The handle points toward the robot base and the hoop axis follows the rod at the start. For rod D the initial tangent is horizontal and can point directly at the robot base, so the handle follows the plate y axis instead, keeping the orientation continuous around the curved bend. Every step keeps the turn of the hoop of the previous one when the robot can reach the point with it. Otherwise it tries other handle angles 10° apart and a tilt of the hoop axis by 10° from the rod in 8 directions, ordered by how far they are from the previous turn, a change of the tilt counting as 15° more. A tilt of 10° costs about 1.4 mm of the clearance between the rod and the hoop. A turn goes when the joints are within their limits, above the table, the rod stays 5 mm outside a ball of 9.2 cm about joint 5 (`WRIST_RADIUS` in `hoop_guide/collision.py`, it holds the end of link 4, links 5 and 6, the flange and the adapter by the meshes of `crs_description`; the arm before joint 4 does not get near the rod), joints 4 and 6 are at most 170° from zero (on 2026-12-01 joint 6 sent to 180° made a full turn with the hoop on the rod), joint 5 is at least 10° from zero (at zero the wrist is in its singularity and joints 4 and 6 turn far for a small move) and none turns by more than 45° in the step, a larger turn would mean the arm swings into another joint configuration with the hoop on the rod. When no turn goes, the hoop goes back out of the rod. Only the first move from home to the synchronization point may turn the joints further. The start search simulates the same choice.
 
+When the camera window shows both plate markers, its status line also
+shows `marker delta: ... mm, ... deg`. This is a camera-only consistency
+check even before starting puzzle mode D; it never commands a robot move.
+
+### Camera phase and marker diagnostics for rod D
+
+The D run logs `D plate measurement quality` after the initial fit and
+`D plate refinement quality` after each later fit. The normal `Check down`
+and `Check up` messages now include the same per-frame diagnostics:
+
+- `plate ... off the prediction`: fused plate pose versus the model.
+- `ID 1` / `ID 2`: independent marker-based plate poses versus the model.
+- `inter-marker`: discrepancy between the two markers in the same image,
+  reported only when both are visible. A large value suggests marker
+  detection, marker placement or projection error, not angular-velocity drift.
+- `frame age`: how old the already-grabbed image is when logged. It **does
+  not measure camera exposure latency**; `CAMERA_LATENCY = 0.15` s is still
+  only an estimate.
+
+If both markers agree with each other but both drift away from the table
+model, examine motion estimation and camera timestamps. If they disagree,
+verify `MARKER_CENTERS`, marker orientations and the calibration plane.
+The homography's calibration RMS is measured on its nine training points,
+not on independently verified plate poses. None of these diagnostics
+changes the motion or collision decisions.
+
 ## Table check
 
 No move is sent that would bring the robot or the hoop below the plate top, `PLATE_HEIGHT` in `hoop_guide/plate.py`, now 7 cm above the robot base frame origin. The arm joints are checked with a radius of 4 cm, the flange with 3 cm and the hoop at the lowest point of its ring. The radii are estimates. A pose that only goes below is treated as out of reach, in every mode including the manual move.

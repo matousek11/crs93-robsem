@@ -84,9 +84,7 @@ def estimate_plate_pose(
         Pose of the plate, None if no known marker is visible.
     """
     poses = [
-        _pose_from_marker(marker, homography)
-        for marker in markers
-        if marker.marker_id in MARKER_CENTERS
+        pose for _, pose in estimate_marker_plate_poses(markers, homography)
     ]
     if not poses:
         return None
@@ -98,6 +96,21 @@ def estimate_plate_pose(
             sum(math.sin(heading) for heading in headings),
             sum(math.cos(heading) for heading in headings),
         ),
+    )
+
+
+def estimate_marker_plate_poses(
+    markers: Sequence[MarkerDetection], homography: Homography
+) -> tuple[tuple[int, PlatePose], ...]:
+    """Returns each known marker's independent estimate of the plate pose.
+
+    This is useful for diagnosing geometric disagreement when a marker is
+    occluded. The regular fused plate pose is intentionally unchanged.
+    """
+    return tuple(
+        (marker.marker_id, _pose_from_marker(marker, homography))
+        for marker in markers
+        if marker.marker_id in MARKER_CENTERS
     )
 
 

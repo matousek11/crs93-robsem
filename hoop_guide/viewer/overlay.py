@@ -3,6 +3,7 @@
 All functions return a new image and leave the input unchanged.
 """
 
+import math
 from collections.abc import Sequence
 
 import cv2
@@ -11,6 +12,7 @@ from numpy.typing import NDArray
 
 from hoop_guide.estimation import TableMotion
 from hoop_guide.plate import PlatePose
+from hoop_guide.plate import estimate_marker_plate_poses
 from hoop_guide.types import Homography
 from hoop_guide.types import Image
 from hoop_guide.types import PixelPoints
@@ -78,13 +80,39 @@ def render(
         if table_estimation is not None
         else None
     )
-    return draw_text(result, status_line(frame, fps, is_rotating_leftwise))
+    marker_agreement = (
+        get_marker_agreement(frame.markers, homography)
+        if homography is not None
+        else None
+    )
+    return draw_text(
+        result,
+        status_line(frame, fps, is_rotating_leftwise, marker_agreement),
+    )
+
+
+def get_marker_agreement(
+    markers: Sequence[MarkerDetection], homography: Homography
+) -> tuple[float, float] | None:
+    """Returns marker-only plate position and heading disagreement.
+
+    Distance is in millimeters, absolute heading difference in degrees.
+    None when both known markers are not in the same frame.
+    """
+    estimates = estimate_marker_plate_poses(markers, homography)
+    if len(estimates) != 2:
+        return None
+    first, second = estimates[0][1], estimates[1][1]
+    distance = math.hypot(first.x - second.x, first.y - second.y)
+    heading = math.remainder(first.heading - second.heading, 2 * math.pi)
+    return distance * 1000.0, abs(math.degrees(heading))
 
 
 def status_line(
     frame: Frame,
     fps: float | None,
     is_rotating_leftwise: bool | None = None,
+    marker_agreement: tuple[float, float] | None = None,
 ) -> str:
     """Returns the status line with FPS, detected markers, and rotation.
 
@@ -93,6 +121,8 @@ def status_line(
         fps: Frame rate of the stream, None while unknown.
         is_rotating_leftwise: True for leftwise (CCW), False for rightwise (CW),
             None while unknown.
+        marker_agreement: Difference of the two independent plate estimates,
+            position [mm] and heading [deg], None when unavailable.
     """
     rate = "-- fps" if fps is None else f"{fps:.1f} fps"
     ids = sorted(marker.marker_id for marker in frame.markers)
@@ -102,7 +132,11 @@ def status_line(
     else:
         rotation = "Left" if is_rotating_leftwise else "Right"
 
-    return f"{rate} | markers: {markers} | rotation: {rotation}"
+    status = f"{rate} | markers: {markers} | rotation: {rotation}"
+    if marker_agreement is not None:
+        distance_mm, angle_deg = marker_agreement
+        status += f" | marker delta: {distance_mm:.1f} mm, {angle_deg:.1f} deg"
+    return status
 
 
 def draw_text(image: Image, text: str) -> Image:

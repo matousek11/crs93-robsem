@@ -24,6 +24,7 @@ from hoop_guide.viewer.overlay import draw_markers
 from hoop_guide.viewer.overlay import draw_plate_pose
 from hoop_guide.viewer.overlay import draw_rod_origin
 from hoop_guide.viewer.overlay import draw_text
+from hoop_guide.viewer.overlay import get_marker_agreement
 from hoop_guide.viewer.overlay import render
 from hoop_guide.viewer.overlay import status_line
 from hoop_guide.vision import Frame
@@ -256,3 +257,29 @@ def test_sizes_do_not_shrink_in_a_narrower_image(image):
     rows_in_reference = drawn_rows(draw_text(reference, "10"))
 
     assert rows_in_narrow == rows_in_reference
+
+
+def test_marker_agreement_is_shown_only_for_two_plate_markers():
+    # Marker 1 and marker 2 have matching plate coordinates in millimeters.
+    first = marker(1, 42.5, 37.5, 40.0)
+    second = marker(2, 117.5, -37.5, 40.0)
+    # The second measured marker is displaced by 3 mm in the robot x axis.
+    second = MarkerDetection(
+        2, PixelPoints(np.asarray(second.corners) + [3.0, 0.0])
+    )
+
+    agreement = get_marker_agreement((first, second), MM_PER_PIXEL)
+
+    assert agreement == pytest.approx((3.0, 0.0), abs=1e-10)
+    assert get_marker_agreement((first,), MM_PER_PIXEL) is None
+    message = status_line(
+        Frame(
+            Image(np.zeros((200, 200, 3), dtype=np.uint8)),
+            0.0,
+            (first, second),
+        ),
+        10.0,
+        True,
+        agreement,
+    )
+    assert "marker delta: 3.0 mm, 0.0 deg" in message

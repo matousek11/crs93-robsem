@@ -45,7 +45,7 @@ SEARCH_WINDOW = 30.0
 SEARCH_STEP = 0.5
 """Time between two tried starts [s]."""
 
-MAX_WAITING_SEARCH_WINDOW = 60.0
+MAX_WAITING_SEARCH_WINDOW = 100.0
 """Longest time starts are searched in when the hoop waits standing, see
 find_waiting_run_schedules [s]."""
 

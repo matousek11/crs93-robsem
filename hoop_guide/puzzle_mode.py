@@ -19,6 +19,7 @@ from hoop_guide.planning import plan_step
 from hoop_guide.plate import PLATE_HEIGHT
 from hoop_guide.plate import PlatePose
 from hoop_guide.plate import estimate_plate_pose
+from hoop_guide.plate import estimate_marker_plate_poses
 from hoop_guide.plate_tracker import CAMERA_LATENCY
 from hoop_guide.plate_tracker import PLATE_SAMPLE_COUNT
 from hoop_guide.plate_tracker import PlateTracker
@@ -292,6 +293,11 @@ class PuzzleMode:
             if table_motion is None:
                 return
             self._table_motion = table_motion
+            if puzzle is Puzzle.D:
+                logger.info(
+                    "D plate measurement quality: %s",
+                    self._describe_plate_error(),
+                )
             self._planned_sent_times = {}
             planner = RodPlanner(puzzle, table_motion, plate_height)
             if puzzle is Puzzle.D:
@@ -757,6 +763,9 @@ class PuzzleMode:
             " off the previous prediction."
         )
         self._table_motion = refined_motion
+        logger.info(
+            "D plate refinement quality: %s", self._describe_plate_error()
+        )
         return planner.with_table_motion(refined_motion)
 
     def _accept_schedule(
@@ -951,7 +960,7 @@ class PuzzleMode:
         )
 
     def _describe_plate_error(self) -> str:
-        """Compares the plate in the newest frame with its prediction."""
+        """Compares each marker and the fused plate pose with prediction."""
         frame = self._frames.latest if self._frames is not None else None
         if frame is None or self._homography is None:
             return "no camera frame"
@@ -962,10 +971,31 @@ class PuzzleMode:
             return f"plate not seen (markers: {markers or 'none'})"
         predicted = self._table_motion.predict(frame.timestamp - CAMERA_LATENCY)
         distance, heading = get_plate_error(measured, predicted)
+        age = max(0.0, self._clock.now() - frame.timestamp)
+        details = []
+        individual = estimate_marker_plate_poses(
+            frame.markers, self._homography
+        )
+        for marker_id, pose in individual:
+            marker_distance, marker_heading = get_plate_error(pose, predicted)
+            details.append(
+                f"ID {marker_id}: {marker_distance * _MILLIMETERS_PER_METER:.1f}"
+                f" mm, {math.degrees(marker_heading):+.1f} deg"
+            )
+        if len(individual) == 2:
+            disagreement, disagreement_heading = get_plate_error(
+                individual[0][1], individual[1][1]
+            )
+            details.append(
+                "inter-marker:"
+                f" {disagreement * _MILLIMETERS_PER_METER:.1f} mm,"
+                f" {abs(math.degrees(disagreement_heading)):.1f} deg"
+            )
         return (
             f"plate {distance * _MILLIMETERS_PER_METER:.1f} mm and"
             f" {math.degrees(heading):+.1f} deg off the prediction (markers:"
-            f" {markers})"
+            f" {markers}; frame age {age * 1000:.0f} ms;"
+            f" {'; '.join(details)})"
         )
 
     def _info(self, message: str) -> None:

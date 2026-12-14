@@ -1007,3 +1007,71 @@ def test_rod_d_hidden_plate_while_waiting_keeps_the_start():
         for info in run.reporter.infos
     )
     assert min(run.motion.heights()) == pytest.approx(BOTTOM_HEIGHT)
+
+
+def test_plate_diagnostics_report_each_marker_and_frame_age():
+    from hoop_guide.estimation import TableMotion
+
+    run = Run()
+    run.clock.time = 10.0
+    run.mode._table_motion = TableMotion(
+        center_x=ROTATION_CENTER[0],
+        center_y=ROTATION_CENTER[1],
+        angular_velocity=ANGULAR_VELOCITY,
+        t_ref=0.0,
+        pose_ref=plate_pose_at(0.0),
+    )
+
+    description = run.mode._describe_plate_error()
+
+    assert "ID 1:" in description
+    assert "frame age" in description
+    assert "inter-marker" not in description
+
+
+def test_plate_diagnostics_show_disagreement_between_both_markers():
+    from hoop_guide.estimation import TableMotion
+
+    run = Run()
+    run.clock.time = 10.0
+    plate_pose = plate_pose_at(10.0 - CAMERA_LATENCY)
+    first_marker = plate_marker(plate_pose)
+    cosine = math.cos(plate_pose.heading)
+    sine = math.sin(plate_pose.heading)
+    marker_offset = np.asarray(MARKER_CENTERS[2]) - np.asarray(
+        MARKER_CENTERS[1]
+    )
+    robot_offset = np.array(
+        [
+            cosine * marker_offset[0] - sine * marker_offset[1],
+            sine * marker_offset[0] + cosine * marker_offset[1],
+        ]
+    )
+    second_marker = MarkerDetection(
+        2,
+        PixelPoints(np.asarray(first_marker.corners) + robot_offset),
+    )
+
+    class TwoMarkerFrames:
+        @property
+        def latest(self):
+            return Frame(
+                IMAGE,
+                10.0,
+                (first_marker, second_marker),
+            )
+
+    run.mode._frames = TwoMarkerFrames()
+    run.mode._table_motion = TableMotion(
+        center_x=ROTATION_CENTER[0],
+        center_y=ROTATION_CENTER[1],
+        angular_velocity=ANGULAR_VELOCITY,
+        t_ref=0.0,
+        pose_ref=plate_pose_at(0.0),
+    )
+
+    description = run.mode._describe_plate_error()
+
+    assert "ID 1:" in description
+    assert "ID 2:" in description
+    assert "inter-marker: 0.0 mm" in description

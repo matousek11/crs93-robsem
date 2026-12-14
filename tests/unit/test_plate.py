@@ -6,6 +6,7 @@ import pytest
 from hoop_guide.plate import MARKER_CENTERS
 from hoop_guide.plate import PlatePose
 from hoop_guide.plate import estimate_plate_pose
+from hoop_guide.plate import estimate_marker_plate_poses
 from hoop_guide.plate import plate_to_robot_directions
 from hoop_guide.plate import plate_to_robot_points
 from hoop_guide.types import Homography
@@ -180,6 +181,45 @@ def test_unknown_marker_is_ignored():
 )
 def test_no_known_marker_returns_none(markers):
     assert estimate_plate_pose(markers, IDENTITY) is None
+
+
+def test_individual_marker_estimates_reveal_position_disagreement():
+    first_marker = marker(
+        1,
+        [
+            (0.9425, 2.0575),
+            (0.9825, 2.0575),
+            (0.9825, 2.0175),
+            (0.9425, 2.0175),
+        ],
+    )
+    second_marker = marker(
+        2,
+        [
+            (1.0275, 1.9825),
+            (1.0675, 1.9825),
+            (1.0675, 1.9425),
+            (1.0275, 1.9425),
+        ],
+    )
+
+    estimates = estimate_marker_plate_poses(
+        [first_marker, second_marker], IDENTITY
+    )
+
+    assert [marker_id for marker_id, _ in estimates] == [1, 2]
+    assert estimates[0][1].x == pytest.approx(1.0)
+    assert estimates[1][1].x == pytest.approx(1.01)
+    assert estimates[0][1].y == pytest.approx(2.0)
+    assert estimates[1][1].y == pytest.approx(2.0)
+
+
+def test_individual_marker_estimates_ignore_unknown_marker():
+    unknown = marker(
+        7, [(0.0, 0.0), (0.1, 0.0), (0.1, 0.1), (0.0, 0.1)]
+    )
+
+    assert estimate_marker_plate_poses([unknown], IDENTITY) == ()
 
 
 # plate_to_robot_points and plate_to_robot_directions
