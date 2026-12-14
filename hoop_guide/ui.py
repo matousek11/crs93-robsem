@@ -20,7 +20,6 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from hoop_guide.calibration import CALIBRATION_POINT_COUNT
 from hoop_guide.manual_mode import POSITION_ROWS
 from hoop_guide.manual_mode import ROTATION_ROWS
 from hoop_guide.manual_mode import ManualRow
@@ -201,7 +200,7 @@ def _render_manual_view(view: ManualView) -> RenderableType:
             _format_hoop_axis(view.state.target_rotation, hoop_axis_index),
             _format_hoop_axis(view.current_rotation, hoop_axis_index),
         )
-    points = f"points {view.recorded_points}/{CALIBRATION_POINT_COUNT}"
+    points = f"points {view.recorded_points}/{view.calibration_target_count}"
     content = Group(
         table,
         Text(""),

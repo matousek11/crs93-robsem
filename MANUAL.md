@@ -195,3 +195,44 @@ The puzzle logs compare the hoop from the joint angles with the rod from the mar
 | Ctrl+C | Stops the motion, waits until the robot stands still, then `soft_home()` and `close()`. Further Ctrl+C during this is ignored. Works anytime. | The robot always ends in a known state and the connection is closed, as the station manual requires. |
 
 The software stop does not replace the Emergency Stop button. If the robot behaves unexpectedly, press it.
+
+## Two-height camera calibration (2 x 9 points)
+
+Use the separate menu option **Two-height camera calibration (2 x 9 points)**.
+It estimates a single perspective camera model from 18 hoop-center
+observations. The program **does not require you to compute two homographies**.
+The original `Manual move` mode remains unchanged.
+
+1. Ensure the rod/plate and workspace allow safe manual movements. Stop the
+   rotating plate. The robot **does not move automatically** in this mode;
+   arrow keys change targets, Enter commands a move, Space saves a point.
+2. Record **nine well-spread XY positions** at one safe hoop-center height
+   (for example 150 mm in robot coordinates), using Space after each move.
+   Use the same hoop orientation for both levels. The program displays
+   `points 1/18` through `9/18`.
+3. Move the hoop up by **at least 40 mm**, preferably 50 mm if safe. Repeat
+   **the same nine XY locations in exactly the same order** at the second
+   height (for example 200 mm). A mismatch of more than 5 mm in XY or a
+   height variation of more than 4 mm per level is rejected.
+4. After the 18th point the software computes a 3D perspective projection,
+   then derives a **single pixel-to-XY homography** at `PLATE_HEIGHT = 0.07 m`,
+   the assumed *top surface of the plate where the markers lie*.
+   **Verify the actual marker height in robot coordinates before use.**
+5. The results are kept in the current `runs/<date_time>/` directory:
+   `height_calibration_points.json` contains the 18 measured pixel/XYZ pairs;
+   `height_homography_candidate.json` contains the candidate homography;
+   `app.log` contains fit error and validation values.
+6. The active `config/homography.json` is overwritten **only** if both
+   ArUco markers are visible in a recent image, their measured sides are
+   within 3 mm of 40 mm and their independent estimated plate centers agree
+   within 3 mm. The prior active file is backed up as
+   `runs/<date_time>/homography_before_height_calibration.json`.
+   If validation cannot run because the hoop blocks a marker, safely move
+   the hoop away and press Space again. The 18 samples stay recorded.
+7. **Restart the application** to load the new homography. Check the physical
+   rod/hoop alignment with the table stopped before attempting Mode D.
+
+This simple two-plane camera model does not remove lens distortion. Even a
+valid marker size and agreement is not a guarantee of absolute robot-to-plate
+accuracy. Do not copy the candidate JSON into the active config without
+validating its geometry. Only one 3x3 homography is used by existing planning.

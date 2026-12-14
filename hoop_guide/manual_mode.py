@@ -4,6 +4,7 @@ import dataclasses
 import enum
 import logging
 import math
+import shutil
 import time
 from pathlib import Path
 from types import TracebackType
@@ -17,6 +18,9 @@ from hoop_guide.calibration import MAX_REPROJECTION_ERROR
 from hoop_guide.calibration import CalibrationSession
 from hoop_guide.calibration import save_homography
 from hoop_guide.geometry import rotation_about_axis
+from hoop_guide.height_calibration import HEIGHT_POINT_COUNT
+from hoop_guide.height_calibration import HeightCalibrationSession
+from hoop_guide.height_calibration import validate_markers
 from hoop_guide.keyboard import Key
 from hoop_guide.planning import NoJointConfigError
 from hoop_guide.types import Point3D
@@ -175,6 +179,7 @@ class ManualView:
     current_rotation: RotationMatrix
     recorded_points: int
     message: str
+    calibration_target_count: int = CALIBRATION_POINT_COUNT
 
 
 class HoopMotion(Protocol):
@@ -265,16 +270,24 @@ class ManualMode:
         keyboard: KeyReader,
         display: ManualDisplay,
         homography_path: Path,
+        *,
+        height_aware: bool = False,
+        run_dir: Path | None = None,
     ) -> None:
         self._motion = motion
         self._frames = frames
         self._keyboard = keyboard
         self._display = display
         self._homography_path = homography_path
+        self._height_aware = height_aware
+        self._run_dir = run_dir
 
     def run(self) -> None:
         """Runs until the operator leaves the mode."""
-        logger.info("Manual move started.")
+        mode_name = (
+            "Two-height calibration" if self._height_aware else "Manual move"
+        )
+        logger.info("%s started.", mode_name)
         with self._keyboard, self._display:
             current_hoop_pose = self._motion.get_hoop_pose()
             state = ManualState(
@@ -283,7 +296,11 @@ class ManualMode:
                 _get_rotation(current_hoop_pose),
                 TurnAngles(np.zeros(len(ROTATION_ROWS))),
             )
-            session = CalibrationSession()
+            session: CalibrationSession | HeightCalibrationSession = (
+                HeightCalibrationSession()
+                if self._height_aware
+                else CalibrationSession()
+            )
             message = ""
             while True:
                 view = ManualView(
@@ -292,6 +309,8 @@ class ManualMode:
                     _get_rotation(current_hoop_pose),
                     session.point_count,
                     message,
+                    (HEIGHT_POINT_COUNT if self._height_aware
+                     else CALIBRATION_POINT_COUNT),
                 )
                 self._display.show(view)
                 state, command = state.handle_key(self._keyboard.read_key())
@@ -326,27 +345,113 @@ class ManualMode:
         return self._motion.get_hoop_pose(), _log("Move done.")
 
     def _record(
-        self, session: CalibrationSession, hoop_position: Point3D
-    ) -> tuple[CalibrationSession, str]:
+        self,
+        session: CalibrationSession | HeightCalibrationSession,
+        hoop_position: Point3D,
+    ) -> tuple[CalibrationSession | HeightCalibrationSession, str]:
         """Records one point, returns the session to continue with."""
         frame = self._frames.latest
         if frame is None:
             return session, _log("No camera image yet, point not recorded.")
         hoop_center = frame.hoop_center
-        if hoop_center is None:
+        if not session.is_complete and hoop_center is None:
             return session, _log(
                 "Hoop not found in the image, point not recorded."
             )
         try:
-            session.record(hoop_center, hoop_position)
+            if not session.is_complete:
+                assert hoop_center is not None
+                session.record(hoop_center, hoop_position)
+                if (
+                    isinstance(session, HeightCalibrationSession)
+                    and self._run_dir is not None
+                ):
+                    session.save_points(
+                        self._run_dir / "height_calibration_points.json"
+                    )
         except ValueError as error:
             return session, _log(str(error))
         if not session.is_complete:
+            is_height = isinstance(session, HeightCalibrationSession)
+            total = HEIGHT_POINT_COUNT if is_height else CALIBRATION_POINT_COUNT
+            instruction = ""
+            if is_height and session.point_count == CALIBRATION_POINT_COUNT:
+                instruction = (
+                    " First level done: raise Z by at least 40 mm and"
+                    " repeat the same nine XY locations."
+                )
             return session, _log(
-                f"Point {session.point_count}/{CALIBRATION_POINT_COUNT}"
-                " recorded."
+                f"Point {session.point_count}/{total} recorded." + instruction
             )
+        if isinstance(session, HeightCalibrationSession):
+            success, result = self._save_height_homography(session, frame)
+            if success:
+                return HeightCalibrationSession(), result
+            return session, result
         return CalibrationSession(), self._save_homography(session)
+
+    def _save_height_homography(
+        self, session: HeightCalibrationSession, frame: Frame
+    ) -> tuple[bool, str]:
+        """Stores observations; activates only marker-validated calibration."""
+        if self._run_dir is None:
+            raise ValueError(
+                "Two-height calibration requires the run directory."
+            )
+        sample_path = self._run_dir / "height_calibration_points.json"
+        session.save_points(sample_path)
+        try:
+            homography, fit_error = session.solve()
+        except ValueError as error:
+            return False, _log(f"Two-height calibration failed: {error}")
+        candidate_path = self._run_dir / "height_homography_candidate.json"
+        save_homography(candidate_path, homography)
+        if time.monotonic() - frame.timestamp > 0.6:
+            return False, _log(
+                "Candidate saved but latest camera image is stale. "
+                "Wait for a new frame and press Space again."
+            )
+        validation = validate_markers(frame, homography)
+        logger.info(
+            "Two-height calibration: 18 points saved to %s;"
+            " 3D fit RMS %.2f mm; candidate at %s.",
+            sample_path, 1000.0 * fit_error, candidate_path,
+        )
+        if validation is None:
+            return False, _log(
+                "Candidate saved but both markers are not visible. "
+                "Move the hoop safely to reveal both and press Space again."
+            )
+        logger.info(
+            "Two-height marker validation: sides %.2f / %.2f mm"
+            " (nominal 40 mm), center disagreement %.2f mm.",
+            1000.0 * validation.marker_1_side,
+            1000.0 * validation.marker_2_side,
+            1000.0 * validation.center_difference,
+        )
+        if not validation.is_valid:
+            return False, _log(
+                "Candidate NOT activated: marker sizes "
+                f"{1000 * validation.marker_1_side:.1f}/"
+                f"{1000 * validation.marker_2_side:.1f} mm, "
+                f"center disagreement "
+                f"{1000 * validation.center_difference:.1f} mm. "
+                "Correct geometry or visibility; press Space to re-check."
+            )
+        if self._homography_path.exists():
+            backup_path = (
+                self._run_dir / "homography_before_height_calibration.json"
+            )
+            shutil.copy2(self._homography_path, backup_path)
+            logger.info("Previous homography backed up to %s.", backup_path)
+        save_homography(self._homography_path, homography)
+        return True, _log(
+            "New marker-plane homography activated; "
+            f"fit RMS {1000 * fit_error:.2f} mm, "
+            f"marker sizes {1000 * validation.marker_1_side:.1f}/"
+            f"{1000 * validation.marker_2_side:.1f} mm. "
+            "Restart application to load it."
+        )
 
     def _save_homography(self, session: CalibrationSession) -> str:
         """Saves the homography of a complete session if it is good enough."""

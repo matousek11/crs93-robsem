@@ -89,6 +89,19 @@ def main() -> int:
                 DEFAULT_HOMOGRAPHY_FILE,
             )
             extra_actions.append(("Manual move", manual_mode.run))
+            height_calibration = ManualMode(
+                Planning(robot),
+                camera_stream,
+                TerminalKeyReader(),
+                RichManualDisplay(),
+                DEFAULT_HOMOGRAPHY_FILE,
+                height_aware=True,
+                run_dir=run_dir,
+            )
+            extra_actions.append((
+                "Two-height camera calibration (2 x 9 points)",
+                height_calibration.run,
+            ))
             rod_check = RodCheck(
                 Planning(robot),
                 camera_stream,
