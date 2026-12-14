@@ -19,6 +19,7 @@ from hoop_guide.logs import setup_logging
 from hoop_guide.manual_mode import ManualMode
 from hoop_guide.planning import Planning
 from hoop_guide.plate import PlatePose
+from hoop_guide.plate_diagnostics import PlateDiagnostics
 from hoop_guide.plate import estimate_plate_pose
 from hoop_guide.puzzle_mode import PuzzleMode
 from hoop_guide.rod_check import RodCheck
@@ -96,6 +97,12 @@ def main() -> int:
                 homography=homography,
             )
             extra_actions.append(("Rod check D", rod_check.run))
+            extra_actions.append((
+                "Plate diagnostics (camera only)",
+                PlateDiagnostics(
+                    camera_stream, homography, run_dir, ui
+                ).run,
+            ))
         App(
             config,
             robot,

@@ -115,6 +115,42 @@ The homography's calibration RMS is measured on its nine training points,
 not on independently verified plate poses. None of these diagnostics
 changes the motion or collision decisions.
 
+### Camera-only plate diagnostic test
+
+Select **Plate diagnostics (camera only)** in the main menu. This test sends
+**no movement commands**, does not modify the plate estimator, IK, or the
+collision logic, and requires a saved `config/homography.json`. It records:
+
+1. **Stationary**: stop the rotating table, leave both markers visible, then
+   press Enter. The program records 15 seconds of camera measurements.
+2. **Rotating**: start rotating the table, press Enter, and keep it turning
+   for 40 seconds. No robot motion is needed.
+
+Each camera frame is saved to `runs/<date_time>/plate_diagnostics.csv`, with
+marker IDs and visibility, image coordinates [px], independently estimated
+plate poses [mm and deg], marker-to-marker error in robot and plate axes,
+mapped marker side length [mm], and frame age [ms]. Missing markers have
+empty CSV values rather than fabricated readings. `app.log` also contains
+summaries with marker visibility, median and 95th-percentile disagreement,
+stationary center jitter, and independently fitted angular speeds from marker
+1, marker 2, and the fused estimate. The phase named `rotating` is analyzed
+after the first 3 s to allow the table to reach a steady speed.
+
+Interpretation:
+
+- A nearly fixed disagreement vector **in the plate axes** suggests the two
+  marker positions/orientations in the plate model should be checked.
+- Error depending on image position suggests the homography or lens
+  distortion may be involved; this is not a camera-intrinsics calibration.
+- Different marker angular-velocity fits or large heading residuals suggest
+  unstable detections. Check visibility and compare the CSV time series.
+- The marker agreement alone cannot establish the true rod center or
+  measure absolute camera latency. Physical validation is still required.
+
+The diagnostic action itself does not move the robot, but **ordinary app
+initialization and shutdown may home the robot**. Use only with a safe robot
+pose and follow the normal startup/shutdown procedure.
+
 ## Table check
 
 No move is sent that would bring the robot or the hoop below the plate top, `PLATE_HEIGHT` in `hoop_guide/plate.py`, now 7 cm above the robot base frame origin. The arm joints are checked with a radius of 4 cm, the flange with 3 cm and the hoop at the lowest point of its ring. The radii are estimates. A pose that only goes below is treated as out of reach, in every mode including the manual move.
