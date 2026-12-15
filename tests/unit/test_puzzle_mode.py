@@ -846,7 +846,7 @@ def test_rod_d_search_hard_budget_rejects_slow_ik_without_motion():
     assert run.clock.now() <= MEASUREMENT_TIMEOUT + D_SEARCH_TIME_LIMIT + 1.0
     assert run.motion.moves == []
     assert any(
-        "60 s planning budget" in warning for warning in run.reporter.warnings
+        f"{D_SEARCH_TIME_LIMIT:.0f} s planning budget" in warning for warning in run.reporter.warnings
     )
 
 

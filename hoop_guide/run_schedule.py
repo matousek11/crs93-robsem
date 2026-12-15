@@ -14,6 +14,7 @@ error of the prediction or of the step times.
 
 import dataclasses
 import enum
+import logging
 import math
 from collections.abc import Callable
 
@@ -87,6 +88,8 @@ find_waiting_run_schedules [rad]."""
 GOOD_JOINT_MARGIN = math.radians(3.0)
 """Joint margin of a run of rod D after which no later start is tried, see
 find_waiting_run_schedules [rad]."""
+
+logger = logging.getLogger(__name__)
 
 _SYNC_INDEX = 0
 
@@ -270,15 +273,25 @@ def find_waiting_run_schedules(  # noqa: PLR0913
         return ()
     rod_points = _get_rod_points_during(planner, now, search_window)
     waiting_starts: list[WaitingStart] = []
+    phase_count = 0
+    waiting_ik_count = 0
+    on_time_count = 0
+    waiting_clear_count = 0
+    simulated_count = 0
+    complete_count = 0
+    best_margin = -math.inf
     for search_index in range(
         math.floor(search_window / WAITING_SEARCH_STEP) + 1
     ):
         if should_abort is not None and should_abort():
             break
+        phase_count += 1
         start_time = earliest_start + search_index * WAITING_SEARCH_STEP
-        for waiting_turn, waiting_angles in _get_waiting_turns(
+        waiting_turns = _get_waiting_turns(
             planner, kinematics, start_time, rod_points, should_abort
-        ):
+        )
+        waiting_ik_count += len(waiting_turns)
+        for waiting_turn, waiting_angles in waiting_turns:
             if should_abort is not None and should_abort():
                 break
             lead_time = control.get_lead_time(
@@ -288,11 +301,14 @@ def find_waiting_run_schedules(  # noqa: PLR0913
             )
             if now + lead_time + WAIT_MARGIN > start_time:
                 continue
+            on_time_count += 1
             waiting_pose = planner.get_hoop_pose(
                 start_time, _SYNC_INDEX, waiting_turn
             )
             if not is_clear_of_rod(waiting_pose, rod_points):
                 continue
+            waiting_clear_count += 1
+            simulated_count += 1
             schedule = _simulate_run(
                 planner,
                 kinematics,
@@ -303,24 +319,36 @@ def find_waiting_run_schedules(  # noqa: PLR0913
             )
             if should_abort is not None and should_abort():
                 break
-            if (
-                schedule is not None
-                and schedule.joint_margin >= MIN_JOINT_MARGIN
-            ):
-                waiting_starts.append(
-                    WaitingStart(
-                        hoop_pose=waiting_pose,
-                        hoop_turn=waiting_turn,
-                        joint_angles=waiting_angles,
-                        lead_time=lead_time,
-                        schedule=schedule,
+            if schedule is not None:
+                complete_count += 1
+                best_margin = max(best_margin, schedule.joint_margin)
+                if schedule.joint_margin >= MIN_JOINT_MARGIN:
+                    waiting_starts.append(
+                        WaitingStart(
+                            hoop_pose=waiting_pose,
+                            hoop_turn=waiting_turn,
+                            joint_angles=waiting_angles,
+                            lead_time=lead_time,
+                            schedule=schedule,
+                        )
                     )
-                )
         if any(
             waiting_start.schedule.joint_margin >= GOOD_JOINT_MARGIN
             for waiting_start in waiting_starts
         ):
             break
+    margin_text = (
+        f"{math.degrees(best_margin):.2f} deg"
+        if complete_count else "none"
+    )
+    logger.info(
+        "D search diagnostics: phases=%d, waiting_IK=%d,"
+        " on_time=%d, waiting_rod_clear=%d, descent_complete=%d/%d,"
+        " best_margin=%s, accepted=%d, aborted=%s.",
+        phase_count, waiting_ik_count, on_time_count, waiting_clear_count,
+        complete_count, simulated_count, margin_text, len(waiting_starts),
+        bool(should_abort is not None and should_abort()),
+    )
     return tuple(waiting_starts)
 
 

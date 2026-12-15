@@ -98,7 +98,7 @@ MIN_WAITING_SAMPLES = 3
 KEY_POLL_PERIOD = 0.02
 """Time between two looks for a key press while the robot stands [s]."""
 
-D_SEARCH_TIME_LIMIT = 60.0
+D_SEARCH_TIME_LIMIT = 120.0
 """Maximum wall-clock budget for rod D planning after the measurement [s]."""
 
 # Measured on 2026-11-25: with tilts the search took up to 8.3 s on a
@@ -233,7 +233,7 @@ class PuzzleMode:
     still.
 
     The synchronization point of rod D cannot be followed for long. It
-    searches automatically for at most 60 s after measuring the table,
+    searches automatically for at most 120 s after measuring the table,
     moves to the waiting pose and stands still until the selected start.
 
     The c key stops the run where it is before the hoop goes down. On the
