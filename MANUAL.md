@@ -236,3 +236,40 @@ This simple two-plane camera model does not remove lens distortion. Even a
 valid marker size and agreement is not a guarantee of absolute robot-to-plate
 accuracy. Do not copy the candidate JSON into the active config without
 validating its geometry. Only one 3x3 homography is used by existing planning.
+
+### Rod D: sampled J4--J6 and hoop collision preflight
+
+For the real robot, after the existing D IK/time search and final camera
+refinement, the program now checks the chosen run **before its first motion**.
+The inexpensive geometric model checks the rod D centerline (inflated for
+its 10x10 mm square cross section) against two capsules from joint frame J4
+to J5 and J5 to J6/flange, the original 92 mm sphere around J5, and the
+annular hoop and its handle. It predicts the rod's rotation while sampling
+the arm's joint-space motion during the approach, stationary waiting, descent
+and bottom-following steps. If a candidate fails, another already-discovered
+start is tried, within the original time budget. No arm motion is sent if
+none passes. The log shows `D J4-J6/hoop collision preflight ...` and
+calculation time and minimum sampled clearance.
+
+During the descent, the controller **does not repeat the expensive sampled
+sweep**: before a new command it compares current joints, target joints,
+arrival time and predicted table phase with the previously checked plan.
+The current thresholds are in `hoop_guide/swept_collision.py`. If the step
+falls outside this corridor, the program sends no further automatic move
+and tells the operator to stop the table and intervene safely. A final camera
+phase and plate-center change outside the tolerance also prevents descent.
+
+**Limitations:** This is a geometric approximation, **not a certified
+collision-free swept volume**. Joint-frame axes and radii are rough proxies
+for physical links, controller interpolation is approximated by linear joint
+interpolation, the robot/table can move between samples, and camera/robot
+errors may exceed the margins. The radii (`ARM_RADIUS`, `FLANGE_RADIUS`,
+`WRIST_RADIUS`) require physical verification. The existing scheduler
+simulates **descent and bottom only**; an ascent is not prevalidated. The
+new checks do not protect the rest of the robot, table or self-collisions
+beyond the previously existing limits. The system cannot automatically
+stop the rotating table, so a failed step on the rod can itself be unsafe.
+
+Do **not** treat a passing preflight as approval for an unattended real run.
+Validate the geometry, timing and full movement offline first, with appropriate
+physical supervision and emergency-stop access.

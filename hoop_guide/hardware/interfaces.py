@@ -81,6 +81,9 @@ class JointMotion(Protocol):
         Shape (6, 3) in the robot frame [m], the base is not included.
         """
 
+    def get_fk_at(self, joint_config: JointConfig) -> Pose:
+        """Returns the flange FK for arbitrary joints without moving."""
+
     def get_fk_pos(self) -> Pose:
         """Returns the flange pose computed from the measured joint angles."""
 

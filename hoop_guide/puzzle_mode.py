@@ -14,6 +14,7 @@ from hoop_guide.keyboard import Key
 from hoop_guide.planning import HoopTurn
 from hoop_guide.planning import Kinematics
 from hoop_guide.planning import NoJointConfigError
+from hoop_guide.planning import Planning
 from hoop_guide.planning import RodPlanner
 from hoop_guide.planning import plan_step
 from hoop_guide.plate import PLATE_HEIGHT
@@ -39,12 +40,18 @@ from hoop_guide.run_schedule import find_waiting_run_schedules
 from hoop_guide.run_schedule import get_heading_time_shift
 from hoop_guide.run_schedule import get_turn_time
 from hoop_guide.run_schedule import retime_waiting_start
+from hoop_guide.swept_collision import CollisionCorridor
+from hoop_guide.swept_collision import certify_descent
 from hoop_guide.types import Homography
 from hoop_guide.types import JointConfig
 from hoop_guide.types import Pose
 from hoop_guide.vision import Frame
 
 logger = logging.getLogger(__name__)
+
+
+class CollisionCorridorError(RuntimeError):
+    """The new motion leaves the offline-checked D collision corridor."""
 
 
 MEASUREMENT_TIMEOUT = 35.0
@@ -273,6 +280,8 @@ class PuzzleMode:
         self._plate_samples: tuple[tuple[float, PlatePose], ...] = ()
         self._planned_sent_times: dict[tuple[RunPhase, int], float] = {}
         self._search_cancelled = False
+        self._collision_corridor: CollisionCorridor | None = None
+        self._corridor_occurrences: dict[tuple[RunPhase, int], int] = {}
 
     def run(self, puzzle: Puzzle) -> None:
         """Goes through the rod of the puzzle, until done or stopped.
@@ -299,6 +308,8 @@ class PuzzleMode:
                     self._describe_plate_error(),
                 )
             self._planned_sent_times = {}
+            self._collision_corridor = None
+            self._corridor_occurrences = {}
             planner = RodPlanner(puzzle, table_motion, plate_height)
             if puzzle is Puzzle.D:
                 started_planner = self._wait_at_the_start(planner)
@@ -308,8 +319,17 @@ class PuzzleMode:
             elif not self._synchronize(planner):
                 return
             last_index = planner.point_count - 1
-            reached_index = self._go_down(planner, last_index)
-            if not self._go_back_out(planner, reached_index):
+            try:
+                reached_index = self._go_down(planner, last_index)
+                if not self._go_back_out(planner, reached_index):
+                    return
+            except CollisionCorridorError as error:
+                self._warn(
+                    "D collision corridor no longer valid:"
+                    f" {error}. No further automatic motion commanded."
+                    " Stop the rotating table and use the emergency stop"
+                    " if contact is imminent; recovery is not prevalidated."
+                )
                 return
         self._info("Puzzle done, returning home.")
         self._robot.soft_home()
@@ -467,6 +487,15 @@ class PuzzleMode:
         while self._motion.is_in_motion():
             self._clock.sleep(MOTION_POLL_PERIOD)
         start_time = waiting_start.schedule.start_time
+        if self._collision_corridor is not None:
+            if max(abs(
+                self._motion.get_joint_angles() - waiting_start.joint_angles
+            )) > math.radians(1.0):
+                self._warn(
+                    "D waiting joints differ from collision preflight."
+                    " No descent; stop the table before any recovery."
+                )
+                return None
         time_to_start = start_time - self._clock.now()
         if time_to_start < 0.0:
             self._warn(
@@ -496,10 +525,58 @@ class PuzzleMode:
                 FINAL_REFINE_LEAD
             ):
                 is_refined = True
+                if (self._collision_corridor is not None
+                        and len(new_samples) < MIN_WAITING_SAMPLES):
+                    self._warn(
+                        "D cannot revalidate collision preflight:"
+                        " too few visible plate frames. Stop the table"
+                        " before recovery; no descent."
+                    )
+                    return None
+                old_start = start_time
                 planner, start_time = self._refine_start(
                     planner, start_time, new_samples
                 )
+                if self._collision_corridor is not None:
+                    shifted = self._collision_corridor.shifted(
+                        start_time - old_start
+                    )
+                    expected = shifted.start_heading
+                    plate_now = planner.table_motion.predict(start_time)
+                    actual = plate_now.heading
+                    if shifted.start_plate_xy is not None and math.hypot(
+                        plate_now.x - shifted.start_plate_xy[0],
+                        plate_now.y - shifted.start_plate_xy[1],
+                    ) > 0.003:
+                        self._warn(
+                            "D plate center moved beyond the collision"
+                            " preflight tolerance; no descent."
+                            " Stop the table before recovery."
+                        )
+                        return None
+                    if abs(math.remainder(
+                        expected - actual, 2 * math.pi
+                    )) > math.radians(1.0):
+                        self._warn(
+                            "D camera phase changed beyond the collision"
+                            " preflight tolerance; no descent."
+                            " Stop the table before recovery."
+                        )
+                        return None
+                    if start_time <= self._clock.now():
+                        self._warn(
+                            "D final phase correction moved start into the"
+                            " past; no descent. Stop the table before recovery."
+                        )
+                        return None
+                    self._collision_corridor = shifted
             self._clock.sleep(KEY_POLL_PERIOD)
+        if self._collision_corridor is not None and not is_refined:
+            self._warn(
+                "D start passed before collision phase revalidation;"
+                " no descent. Stop the table before recovery."
+            )
+            return None
         return planner
 
     def _poll_search_stop(self) -> bool:
@@ -627,30 +704,105 @@ class PuzzleMode:
         )
         if should_abort():
             return None
-        try:
-            waiting_start = retime_waiting_start(
-                waiting_start,
-                planner,
-                refined_planner,
-                self._motion,
-                joint_angles=self._motion.get_joint_angles(),
-                sent_time=self._clock.now(),
+        # First consider the best joint-margin run. On a swept collision,
+        # try the next good run without repeating expensive IK search.
+        remaining = list(waiting_starts)
+        rejected = 0
+        last_retime_error: NoJointConfigError | None = None
+        while remaining and not should_abort():
+            original = choose_waiting_start(
+                tuple(remaining), self._clock.now(), turn_time
             )
-        except NoJointConfigError as error:
+            if original is None:
+                break
+            # Remove the corresponding unshifted candidate exactly once.
+            matching = next((
+                index for index, candidate in enumerate(remaining)
+                if candidate.hoop_turn == original.hoop_turn
+                and abs(math.remainder(
+                    candidate.schedule.start_time
+                    - original.schedule.start_time,
+                    turn_time,
+                )) < 1e-4
+                and max(abs(
+                    candidate.joint_angles - original.joint_angles
+                )) < 1e-5
+            ), None)
+            if matching is None:
+                # Choose-with-shift can also choose a schedule after turns.
+                matching = min(range(len(remaining)), key=lambda index: (
+                    abs(remaining[index].schedule.joint_margin
+                        - original.schedule.joint_margin)
+                ))
+            remaining.pop(matching)
+            try:
+                candidate = retime_waiting_start(
+                    original, planner, refined_planner, self._motion,
+                    joint_angles=self._motion.get_joint_angles(),
+                    sent_time=self._clock.now(),
+                )
+            except NoJointConfigError as error:
+                last_retime_error = error
+                rejected += 1
+                continue
+            if should_abort():
+                return None
+            if not isinstance(self._motion, Planning) and getattr(
+                self._robot, "is_real", False
+            ):
+                self._warn(
+                    "Real robot has no supported collision preflight"
+                    " kinematics. No move commanded."
+                )
+                return None
+            if isinstance(self._motion, Planning):
+                preflight_started = self._clock.now()
+                corridor = certify_descent(
+                    self._motion, refined_planner,
+                    self._motion.get_joint_angles(), candidate.joint_angles,
+                    preflight_started,
+                    preflight_started + candidate.lead_time,
+                    candidate.schedule.start_time,
+                    candidate.schedule.steps,
+                    should_abort=should_abort,
+                )
+                preflight_duration = (
+                    self._clock.now() - preflight_started
+                )
+                if corridor is None:
+                    logger.info(
+                        "D J4-J6/hoop collision preflight rejected candidate"
+                        " (%.2f s).", preflight_duration,
+                    )
+                    rejected += 1
+                    continue
+                self._collision_corridor = corridor
+                logger.info(
+                    "D J4-J6/hoop collision preflight passed:"
+                    " minimum sampled clearance %.1f mm; checked"
+                    " approach, wait, down and bottom in %.2f s.",
+                    1000.0 * corridor.minimum_clearance,
+                    preflight_duration,
+                )
+            self._accept_schedule(candidate.schedule, search_time)
+            remaining_time = candidate.schedule.start_time - self._clock.now()
+            self._info(
+                "Moving to the start, going down the rod in"
+                f" {remaining_time:.1f} s. Press c to stop and return home."
+            )
+            return candidate, refined_planner
+        if last_retime_error is not None:
             self._warn(
-                "The waiting pose of the refined table motion is out of reach:"
-                f" {error}"
+                "The waiting pose of the refined table motion is out of"
+                f" reach: {last_retime_error}"
             )
-            return None
-        if should_abort():
-            return None
-        self._accept_schedule(waiting_start.schedule, search_time)
-        remaining_time = waiting_start.schedule.start_time - self._clock.now()
-        self._info(
-            "Moving to the start, going down the rod in"
-            f" {remaining_time:.1f} s. Press c to stop and return home."
-        )
-        return waiting_start, refined_planner
+        if rejected:
+            self._warn(
+                f"D preflight rejected {rejected} candidate(s) for"
+                " updated IK or J4-J6/hoop swept collisions."
+                " No move commanded."
+            )
+        return None
 
     def _refine_table_motion(
         self,
@@ -888,15 +1040,30 @@ class PuzzleMode:
             ValueError: The planner cannot give a pose for the point.
         """
         sent_time = self._clock.now()
+        current_angles = self._motion.get_joint_angles()
         step = plan_step(
             planner,
             self._motion,
             index,
             sent_time,
-            self._motion.get_joint_angles(),
+            current_angles,
             hoop_turn=self._hoop_turn,
             can_flip=can_flip,
         )
+        if self._collision_corridor is not None and phase in (
+            RunPhase.DOWN, RunPhase.BOTTOM
+        ):
+            key = (phase, index)
+            occurrence = self._corridor_occurrences.get(key, 0)
+            if not self._collision_corridor.check_step(
+                planner, phase, index, current_angles,
+                step.joint_angles, step.arrival_time, occurrence,
+            ):
+                raise CollisionCorridorError(
+                    f"{phase.value} point {index} differs from the"
+                    " prechecked time, joints or table phase"
+                )
+            self._corridor_occurrences[key] = occurrence + 1
         self._hoop_turn = step.hoop_turn
         self._motion.move_to_joint_config(step.joint_angles)
         while self._motion.is_in_motion():

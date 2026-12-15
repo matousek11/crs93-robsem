@@ -384,6 +384,16 @@ class Planning:
             )
         ]
 
+    def get_link_points(self, joint_config: JointConfig) -> Points3D:
+        """Returns robot joint origins for collision preflight."""
+        return self.robot.get_link_points(joint_config)
+
+    def get_collision_hoop_pose(self, joint_config: JointConfig) -> Pose:
+        """Returns real hoop FK at an arbitrary planned joint configuration."""
+        return self.hoop_mount.to_hoop_pose(
+            self.robot.get_fk_at(joint_config)
+        )
+
     def get_hoop_pose(self) -> Pose:
         """Returns the hoop pose computed from the measured joint angles."""
         return self.hoop_mount.to_hoop_pose(self.robot.get_fk_pos())

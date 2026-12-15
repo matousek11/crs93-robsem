@@ -186,6 +186,10 @@ class Robot:
             points[link_index] = pose[:3, 3]
         return Points3D(points)
 
+    def get_fk_at(self, joint_config: JointConfig) -> Pose:
+        """Returns a flange pose for arbitrary joints, with no motion."""
+        return Pose(np.asarray(self._crs.fk(joint_config), dtype=np.float64))
+
     def get_fk_pos(self) -> Pose:
         """Returns the flange pose computed from the measured joint angles.
 
