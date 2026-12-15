@@ -19,6 +19,7 @@ from hoop_guide.puzzle_mode import BACK_OUT_HOLD_TIMEOUT
 from hoop_guide.puzzle_mode import INITIAL_SEARCH_TIME
 from hoop_guide.puzzle_mode import MEASUREMENT_TIMEOUT
 from hoop_guide.puzzle_mode import MOTION_POLL_PERIOD
+from hoop_guide.puzzle_mode import REFINE_SAMPLE_COUNT
 from hoop_guide.puzzle_mode import REFINE_TIMEOUT
 from hoop_guide.puzzle_mode import SEARCH_BASELINE
 from hoop_guide.puzzle_mode import SEARCH_TIME_MARGIN
@@ -59,6 +60,12 @@ ENTER_TIME = 8.0 + 2 * math.pi / ANGULAR_VELOCITY
 FIRST_START_DELAY = SEARCH_TIME_MARGIN * INITIAL_SEARCH_TIME  # [s]
 # A few steps down the rod after the start [s].
 STOP_ON_ROD_TIME = ENTER_TIME + FIRST_START_DELAY + 1.5
+# The search of rod D starts by itself once the frames span SEARCH_BASELINE
+# from the first one of the measurement, the camera starts at 0 s [s].
+D_SEARCH_TIME = SEARCH_BASELINE - CAMERA_LATENCY
+# The search ends at once on the fake clock, the move to the waiting pose
+# follows after the frames of the second refined motion [s].
+D_WAITING_TIME = D_SEARCH_TIME + REFINE_SAMPLE_COUNT * FRAME_PERIOD
 LOW_HEIGHT = PLATE_HEIGHT + 0.1  # rules make points below this unreachable
 
 
@@ -199,6 +206,9 @@ class FakeMotion:
 
     def get_hoop_pose(self):
         return self.moves[-1][1].copy()
+
+    def get_rod_clearance(self, joint_config, rod_points):
+        return math.inf
 
     def get_joint_configs(self, hoop_pose, rod_points=None):
         try:
@@ -628,7 +638,7 @@ def step_messages(caplog):
 
 def test_rod_d_steps_on_the_rod_take_the_planned_hoop_turns(caplog):
     with caplog.at_level("INFO", logger="hoop_guide.puzzle_mode"):
-        run = run_rod_d(timed_keys=[(ENTER_TIME, Key.ENTER)])
+        run = run_rod_d()
 
     first_on_rod = next(
         m for m in step_messages(caplog) if m.startswith("Step to path point 1")
@@ -647,9 +657,7 @@ class SlowMotion(FakeMotion):
 
 def test_rod_d_run_behind_the_simulation_chooses_the_hoop_turns(caplog):
     with caplog.at_level("INFO", logger="hoop_guide.puzzle_mode"):
-        run = run_rod_d(
-            timed_keys=[(ENTER_TIME, Key.ENTER)], motion_class=SlowMotion
-        )
+        run = run_rod_d(motion_class=SlowMotion)
 
     leaving = [
         m for m in run.reporter.infos if "Leaving the simulated run" in m
@@ -670,9 +678,7 @@ class FastMotion(FakeMotion):
 
 def test_rod_d_run_ahead_of_the_simulation_waits_for_it(caplog):
     with caplog.at_level("INFO", logger="hoop_guide.puzzle_mode"):
-        run = run_rod_d(
-            timed_keys=[(ENTER_TIME, Key.ENTER)], motion_class=FastMotion
-        )
+        run = run_rod_d(motion_class=FastMotion)
 
     checks = [
         r.getMessage()
@@ -698,9 +704,7 @@ class FirstStepChoiceFails(FakeMotion):
 
 
 def test_rod_d_planned_turn_out_of_reach_chooses_another_and_goes_on():
-    run = run_rod_d(
-        timed_keys=[(ENTER_TIME, Key.ENTER)], motion_class=FirstStepChoiceFails
-    )
+    run = run_rod_d(motion_class=FirstStepChoiceFails)
 
     assert any(
         "Leaving the simulated run, No joint configuration" in m
@@ -874,12 +878,12 @@ def run_rod_d(**options):
 
 
 def test_rod_d_hoop_moves_once_to_the_start_and_stands_there():
-    run = run_rod_d(timed_keys=[(ENTER_TIME, Key.ENTER)])
+    run = run_rod_d()
 
     (waiting_time, waiting_pose), (start_time, _) = run.motion.moves[:2]
     # After the search, which ends at once, and the frames of the refined
     # table motion.
-    assert ENTER_TIME <= waiting_time <= ENTER_TIME + REFINE_TIMEOUT
+    assert D_SEARCH_TIME <= waiting_time <= D_SEARCH_TIME + REFINE_TIMEOUT
     assert start_time - waiting_time >= WAIT_MARGIN
     plate = plate_pose_at(start_time)
     expected_x = plate.x + math.cos(plate.heading) * ROD_D_SYNC_X
@@ -892,7 +896,7 @@ def test_rod_d_hoop_moves_once_to_the_start_and_stands_there():
 
 
 def test_rod_d_run_goes_down_to_the_stop_height_and_back_home():
-    run = run_rod_d(timed_keys=[(ENTER_TIME, Key.ENTER)])
+    run = run_rod_d()
 
     heights = run.motion.heights()
     assert min(heights) == pytest.approx(BOTTOM_HEIGHT)
@@ -903,27 +907,36 @@ def test_rod_d_run_goes_down_to_the_stop_height_and_back_home():
 
 def test_rod_d_start_search_with_an_executor_goes_down_and_back_home():
     with concurrent.futures.ThreadPoolExecutor(2) as executor:
-        run = run_rod_d(
-            timed_keys=[(ENTER_TIME, Key.ENTER)], search_executor=executor
-        )
+        run = run_rod_d(search_executor=executor)
 
     assert min(run.motion.heights()) == pytest.approx(BOTTOM_HEIGHT)
     assert run.robot.home_count == 1
     assert run.reporter.warnings == []
 
 
-def test_rod_d_stop_before_the_search_does_not_move():
-    run = run_rod_d(timed_keys=[(ENTER_TIME, Key.STOP)])
+def test_rod_d_stop_while_collecting_frames_does_not_move():
+    run = run_rod_d(timed_keys=[(D_SEARCH_TIME - 10.0, Key.STOP)])
 
     assert run.motion.moves == []
     assert run.robot.home_count == 0
+    assert "Stopped." in run.reporter.infos
+
+
+def test_rod_d_stop_during_the_search_ends_it_without_moving():
+    # Every choice of joints takes 0.01 s, the first start alone takes
+    # several seconds and finds a run.
+    run = run_rod_d(
+        timed_keys=[(D_SEARCH_TIME + 0.5, Key.STOP)], choice_time=0.01
+    )
+
+    assert run.motion.moves == []
+    assert run.robot.home_count == 0
+    assert run.reporter.infos[-1] == "Stopped."
 
 
 def test_rod_d_stop_while_waiting_returns_home_without_going_down():
     # The hoop stands at the waiting pose WAIT_MARGIN before the start.
-    run = run_rod_d(
-        timed_keys=[(ENTER_TIME, Key.ENTER), (ENTER_TIME + 1.0, Key.STOP)]
-    )
+    run = run_rod_d(timed_keys=[(D_WAITING_TIME + 1.0, Key.STOP)])
 
     assert len(run.motion.moves) == 1
     assert run.robot.home_count == 1
@@ -932,7 +945,7 @@ def test_rod_d_stop_while_waiting_returns_home_without_going_down():
 
 def test_rod_d_without_a_start_stays_home_until_stopped():
     run = run_rod_d(
-        timed_keys=[(ENTER_TIME, Key.ENTER), (ENTER_TIME + 3.0, Key.STOP)],
+        timed_keys=[(D_SEARCH_TIME + 3.0, Key.STOP)],
         is_reachable=lambda pose, time: pose[2, 3] >= LOW_HEIGHT,
     )
 
@@ -943,10 +956,10 @@ def test_rod_d_without_a_start_stays_home_until_stopped():
 
 def test_rod_d_enter_searches_again_after_no_start():
     def is_reachable(pose, time):
-        return pose[2, 3] >= LOW_HEIGHT or time > ENTER_TIME + 2.0
+        return pose[2, 3] >= LOW_HEIGHT or time > D_SEARCH_TIME + 2.0
 
     run = run_rod_d(
-        timed_keys=[(ENTER_TIME, Key.ENTER), (ENTER_TIME + 3.0, Key.ENTER)],
+        timed_keys=[(D_SEARCH_TIME + 3.0, Key.ENTER)],
         is_reachable=is_reachable,
     )
 
@@ -958,7 +971,7 @@ def test_rod_d_enter_searches_again_after_no_start():
 def test_rod_d_start_passed_during_a_long_search_is_a_turn_later():
     # Every choice of joints takes 0.01 s, the search outlasts its estimate
     # and the starts it found have passed when it ends.
-    run = run_rod_d(timed_keys=[(ENTER_TIME, Key.ENTER)], choice_time=0.01)
+    run = run_rod_d(choice_time=0.01)
 
     (waiting_time, _), (start_time, _) = run.motion.moves[:2]
     assert start_time - waiting_time >= WAIT_MARGIN
@@ -968,7 +981,6 @@ def test_rod_d_start_passed_during_a_long_search_is_a_turn_later():
 
 def test_rod_d_waiting_pose_out_of_reach_only_in_reality_does_not_move():
     run = run_rod_d(
-        timed_keys=[(ENTER_TIME, Key.ENTER)],
         is_reachable=lambda pose, time: False,
         is_reachable_in_search=lambda pose, time: True,
     )
@@ -985,9 +997,7 @@ def test_rod_d_arrival_after_the_start_returns_home_without_going_down():
             # The move to the waiting pose takes 100 s.
             self._remaining_checks = round(100.0 / MOTION_POLL_PERIOD)
 
-    run = run_rod_d(
-        timed_keys=[(ENTER_TIME, Key.ENTER)], motion_class=SlowFirstMove
-    )
+    run = run_rod_d(motion_class=SlowFirstMove)
 
     assert "after the start, returning home" in run.reporter.warnings[0]
     assert len(run.motion.moves) == 1
@@ -1041,16 +1051,14 @@ def test_way_up_out_of_reach_too_long_warns_and_does_not_go_home():
 
 
 def test_rod_d_table_motion_is_refined_before_the_move_to_the_start():
-    run = run_rod_d(timed_keys=[(ENTER_TIME, Key.ENTER)])
+    run = run_rod_d()
 
     assert any("Table motion refined" in info for info in run.reporter.infos)
     assert run.robot.home_count == 1
 
 
 def test_rod_d_without_new_frames_goes_on_with_the_measured_motion():
-    run = run_rod_d(
-        timed_keys=[(ENTER_TIME, Key.ENTER)], frames_stop_after=ENTER_TIME
-    )
+    run = run_rod_d(frames_stop_after=D_SEARCH_TIME)
 
     assert any(
         "the table motion is not refined" in info for info in run.reporter.infos
@@ -1059,14 +1067,15 @@ def test_rod_d_without_new_frames_goes_on_with_the_measured_motion():
 
 
 def test_rod_d_waiting_pose_of_the_refined_motion_out_of_reach_searches_again():
-    # The first refined motion takes about 1 s of frames and the search ends
-    # at once, the sync point is out of reach from then on, when the start
-    # is retimed after the second refined motion.
+    # The sync point is out of reach after the search, when the start is
+    # retimed after the second refined motion.
     def is_reachable_in_search(pose, time):
-        return time <= ENTER_TIME + 1.5 or pose[2, 3] < ROD_D_SYNC_HEIGHT - 0.01
+        return (
+            time <= D_SEARCH_TIME + 0.5 or pose[2, 3] < ROD_D_SYNC_HEIGHT - 0.01
+        )
 
     run = run_rod_d(
-        timed_keys=[(ENTER_TIME, Key.ENTER), (ENTER_TIME + 5.0, Key.STOP)],
+        timed_keys=[(D_WAITING_TIME + 5.0, Key.STOP)],
         is_reachable_in_search=is_reachable_in_search,
     )
 
@@ -1075,9 +1084,7 @@ def test_rod_d_waiting_pose_of_the_refined_motion_out_of_reach_searches_again():
 
 
 def test_rod_d_waits_for_frames_over_the_search_baseline_before_searching():
-    # Enter right after the measurement, which ends after about 5 s.
-    enter_time = 6.0
-    run = run_rod_d(timed_keys=[(enter_time, Key.ENTER)])
+    run = run_rod_d()
 
     assert any("Collecting frames for" in info for info in run.reporter.infos)
     assert run.motion.moves[0][0] >= SEARCH_BASELINE
@@ -1085,7 +1092,7 @@ def test_rod_d_waits_for_frames_over_the_search_baseline_before_searching():
 
 
 def test_rod_d_table_motion_is_refined_while_the_hoop_waits():
-    run = run_rod_d(timed_keys=[(ENTER_TIME, Key.ENTER)])
+    run = run_rod_d()
 
     assert any(
         "Table motion refined" in info and "at the start" in info
@@ -1094,12 +1101,8 @@ def test_rod_d_table_motion_is_refined_while_the_hoop_waits():
 
 
 def test_rod_d_hidden_plate_while_waiting_keeps_the_start():
-    # The plate is hidden from the move to the waiting pose on, after the
-    # two refined motions of about 1 s each.
-    run = run_rod_d(
-        timed_keys=[(ENTER_TIME, Key.ENTER)],
-        plate_hidden_after=ENTER_TIME + 1.95,
-    )
+    # The plate is hidden from the move to the waiting pose on.
+    run = run_rod_d(plate_hidden_after=D_WAITING_TIME + 0.5)
 
     assert any(
         "while the hoop waited, the table motion is not refined" in info

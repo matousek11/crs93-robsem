@@ -38,3 +38,15 @@ def test_copy_sent_to_another_process_is_virtual_and_computes_the_same():
         ik_options,
         atol=1e-9,
     )
+
+
+def test_flange_pose_of_joint_angles_is_at_the_last_link_point():
+    robot = Robot("crs93", is_real=False)
+    joint_config = robot.get_ik_options(FLANGE_POSE)[0]
+
+    flange_pose = robot.get_fk(joint_config)
+
+    np.testing.assert_allclose(flange_pose, FLANGE_POSE, atol=1e-9)
+    np.testing.assert_allclose(
+        flange_pose[:3, 3], robot.get_link_points(joint_config)[-1], atol=1e-9
+    )

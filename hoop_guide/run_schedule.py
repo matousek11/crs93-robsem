@@ -19,6 +19,7 @@ import functools
 import math
 from collections.abc import Callable
 from collections.abc import Iterator
+from typing import Protocol
 
 import numpy as np
 
@@ -35,6 +36,8 @@ from hoop_guide.planning import get_joint_margin
 from hoop_guide.planning import get_step_margin
 from hoop_guide.planning import get_wrist_margin
 from hoop_guide.planning import plan_step
+from hoop_guide.swept_collision import RodClearance
+from hoop_guide.swept_collision import get_move_clearance
 from hoop_guide.types import JointConfig
 from hoop_guide.types import Points3D
 from hoop_guide.types import Pose
@@ -98,6 +101,10 @@ GOOD_JOINT_MARGIN = math.radians(3.0)
 find_waiting_run_schedules [rad]."""
 
 _SYNC_INDEX = 0
+
+
+class SearchKinematics(Kinematics, RodClearance, Protocol):
+    """Kinematics of the start search of rod D, see _is_run_clear."""
 
 
 class RunPhase(enum.Enum):
@@ -236,13 +243,14 @@ def find_run_schedule(  # noqa: PLR0913
 
 def find_waiting_run_schedules(  # noqa: PLR0913
     planner: RodPlanner,
-    kinematics: Kinematics,
+    kinematics: SearchKinematics,
     joint_angles: JointConfig,
     *,
     now: float,
     earliest_start: float,
     turn_time: float,
     executor: concurrent.futures.Executor | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> tuple[WaitingStart, ...]:
     """Returns the runs that go down with the hoop waiting standing.
 
@@ -256,8 +264,10 @@ def find_waiting_run_schedules(  # noqa: PLR0913
     least MIN_JOINT_MARGIN, the rod passes the standing hoop in
     every heading of the table (is_clear_of_rod), so the hoop may stand
     there longer, and the run goes down and follows the bottom as in
-    find_run_schedule. The way back up is not required, the puzzle is solved
-    at the bottom and the hoop goes up as far as it can, see PuzzleMode.
+    find_run_schedule without the rod touching the wrist, the flange or the
+    hoop, see _is_run_clear. The way back up is not required, the puzzle is
+    solved at the bottom and the hoop goes up as far as it can, see
+    PuzzleMode.
     The search ends after the first start with a run of GOOD_JOINT_MARGIN.
     Which run to take is decided after the search, see choose_waiting_start.
 
@@ -277,6 +287,8 @@ def find_waiting_run_schedules(  # noqa: PLR0913
         executor: Runs the starts, e.g. a ProcessPoolExecutor, which gets
             copies of planner and kinematics. None tries one start after
             another here.
+        should_stop: Asked after every start, True ends the search with the
+            runs found so far, e.g. when the operator stops the run.
 
     Returns:
         The runs that go through, the earliest start first.
@@ -303,7 +315,7 @@ def find_waiting_run_schedules(  # noqa: PLR0913
         if any(
             waiting_start.schedule.joint_margin >= GOOD_JOINT_MARGIN
             for waiting_start in waiting_starts
-        ):
+        ) or (should_stop is not None and should_stop()):
             break
     return tuple(waiting_starts)
 
@@ -334,7 +346,7 @@ def _find_at_every_start(
 
 def _find_waiting_starts_at(  # noqa: PLR0913, PLR0917
     planner: RodPlanner,
-    kinematics: Kinematics,
+    kinematics: SearchKinematics,
     joint_angles: JointConfig,
     now: float,
     rod_points: Points3D,
@@ -360,7 +372,18 @@ def _find_waiting_starts_at(  # noqa: PLR0913, PLR0917
         schedule = _simulate_run(
             planner, kinematics, waiting_angles, waiting_turn, start_time
         )
-        if schedule is not None and schedule.joint_margin >= MIN_JOINT_MARGIN:
+        if (
+            schedule is not None
+            and schedule.joint_margin >= MIN_JOINT_MARGIN
+            and _is_run_clear(
+                planner,
+                kinematics,
+                joint_angles,
+                waiting_angles,
+                rod_points,
+                schedule,
+            )
+        ):
             waiting_starts.append(
                 WaitingStart(
                     hoop_pose=waiting_pose,
@@ -371,6 +394,67 @@ def _find_waiting_starts_at(  # noqa: PLR0913, PLR0917
                 )
             )
     return waiting_starts
+
+
+def _is_run_clear(  # noqa: PLR0913, PLR0917
+    planner: RodPlanner,
+    kinematics: SearchKinematics,
+    joint_angles: JointConfig,
+    waiting_angles: JointConfig,
+    rod_points: Points3D,
+    schedule: RunSchedule,
+) -> bool:
+    """Returns True when the rod stays off the robot and the hoop in a run.
+
+    The move to the waiting pose and the stand there are checked against
+    the rod in every heading of rod_points, they may come a turn later, see
+    choose_waiting_start. Every step from the start on is checked against
+    the rod as it turns: the robot stands until the step is sent, then
+    moves. See get_move_clearance.
+
+    Args:
+        planner: Path of the hoop, with the rod as it turns.
+        kinematics: Clearance of the robot and the hoop from the rod.
+        joint_angles: Joint angles before the move to the waiting pose
+            [rad].
+        waiting_angles: Joint angles in the waiting pose [rad].
+        rod_points: Rod points in every heading of the table [m].
+        schedule: The run from the start on.
+    """
+    if (
+        get_move_clearance(
+            kinematics,
+            joint_angles,
+            waiting_angles,
+            start_time=0.0,
+            end_time=0.0,
+            get_rod_points=lambda time: rod_points,
+        )
+        <= 0.0
+    ):
+        return False
+    angles, arrival_time = waiting_angles, schedule.start_time
+    for step in schedule.steps:
+        stand_clearance = get_move_clearance(
+            kinematics,
+            angles,
+            angles,
+            start_time=arrival_time,
+            end_time=step.sent_time,
+            get_rod_points=planner.get_rod_points,
+        )
+        move_clearance = get_move_clearance(
+            kinematics,
+            angles,
+            step.joint_angles,
+            start_time=step.sent_time,
+            end_time=step.arrival_time,
+            get_rod_points=planner.get_rod_points,
+        )
+        if min(stand_clearance, move_clearance) <= 0.0:
+            return False
+        angles, arrival_time = step.joint_angles, step.arrival_time
+    return True
 
 
 def get_turn_time(angular_velocity: float) -> float:

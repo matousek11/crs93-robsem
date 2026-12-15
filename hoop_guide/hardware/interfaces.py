@@ -84,5 +84,8 @@ class JointMotion(Protocol):
     def get_fk_pos(self) -> Pose:
         """Returns the flange pose computed from the measured joint angles."""
 
+    def get_fk(self, joint_config: JointConfig) -> Pose:
+        """Returns the flange pose of a joint configuration."""
+
     def is_in_motion(self) -> bool:
         """Returns True while the controller is still executing a move."""

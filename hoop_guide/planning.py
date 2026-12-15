@@ -20,6 +20,7 @@ from hoop_guide.plate import plate_to_robot_points
 from hoop_guide.rods import STOP_HEIGHT
 from hoop_guide.rods import Puzzle
 from hoop_guide.rods import rod_centerline
+from hoop_guide.swept_collision import get_configuration_clearance
 from hoop_guide.types import JointConfig
 from hoop_guide.types import JointSpeeds
 from hoop_guide.types import PlateDirections3D
@@ -406,6 +407,24 @@ class Planning:
     def get_hoop_pose(self) -> Pose:
         """Returns the hoop pose computed from the measured joint angles."""
         return self.hoop_mount.to_hoop_pose(self.robot.get_fk_pos())
+
+    def get_rod_clearance(
+        self, joint_config: JointConfig, rod_points: Points3D
+    ) -> float:
+        """Returns how far the rod is from the wrist, flange and hoop [m].
+
+        Negative when the rod is inside, see get_configuration_clearance.
+
+        Args:
+            joint_config: Joint angles of the robot [rad].
+            rod_points: Points of the rod centerline, shape (N, 3) in the
+                robot frame [m].
+        """
+        return get_configuration_clearance(
+            self.robot.get_link_points(joint_config),
+            self.hoop_mount.to_hoop_pose(self.robot.get_fk(joint_config)),
+            rod_points,
+        )
 
     def is_in_motion(self) -> bool:
         """Returns True while the robot is still moving."""

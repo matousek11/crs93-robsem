@@ -14,7 +14,6 @@ from hoop_guide.estimation import TableMotion
 from hoop_guide.estimation import refine_table_motion
 from hoop_guide.keyboard import Key
 from hoop_guide.planning import HoopTurn
-from hoop_guide.planning import Kinematics
 from hoop_guide.planning import NoJointConfigError
 from hoop_guide.planning import RodPlanner
 from hoop_guide.planning import StepPlan
@@ -35,6 +34,7 @@ from hoop_guide.run_schedule import SEARCH_WINDOW
 from hoop_guide.run_schedule import TIME_MARGIN
 from hoop_guide.run_schedule import RunPhase
 from hoop_guide.run_schedule import RunSchedule
+from hoop_guide.run_schedule import SearchKinematics
 from hoop_guide.run_schedule import SimulatedStep
 from hoop_guide.run_schedule import WaitingStart
 from hoop_guide.run_schedule import choose_waiting_start
@@ -115,7 +115,7 @@ _SYNC_INDEX = 0
 _MILLIMETERS_PER_METER = 1000.0
 
 
-class PuzzleMotion(Kinematics, Protocol):
+class PuzzleMotion(SearchKinematics, Protocol):
     """Moving the hoop."""
 
     def get_joint_angles(self) -> JointConfig:
@@ -227,8 +227,9 @@ class PuzzleMode:
     still.
 
     The synchronization point of rod D cannot be followed for long. There
-    Enter searches for a start first and the hoop moves at once to where
-    the point is at the start and stands there, see _wait_at_the_start.
+    a start is searched for right after the measurement and the hoop moves
+    at once to where the point is at the start and stands there, see
+    _wait_at_the_start.
 
     The c key stops the run where it is before the hoop goes down. On the
     rod it and an unreachable point both turn the hoop back out of the rod,
@@ -280,6 +281,7 @@ class PuzzleMode:
             collections.deque()
         )
         self._is_following_plan = False
+        self._is_stop_pressed = False
 
     def run(self, puzzle: Puzzle) -> None:
         """Goes through the rod of the puzzle, until done or stopped.
@@ -428,8 +430,9 @@ class PuzzleMode:
     def _wait_at_the_start(self, planner: RodPlanner) -> RodPlanner | None:
         """Waits standing at the start of the run, None if stopped.
 
-        For rod D. Enter searches for a start, see _find_waiting_start. The
-        hoop then moves at once to the planned joint angles where the
+        For rod D. A start is searched for at once, see _find_waiting_start,
+        and again on Enter when none was found. The c key stops the search.
+        The hoop then moves at once to the planned joint angles where the
         synchronization point is at the start and stands there until it,
         collecting frames. FINAL_REFINE_LEAD before the start they refine the
         table motion and move the start, see _refine_start. The c key while
@@ -438,16 +441,20 @@ class PuzzleMode:
         Returns:
             The path to go down, with the refined table motion.
         """
-        self._info("Press Enter to search for a start, c to stop.")
-        found: tuple[WaitingStart, RodPlanner] | None = None
-        while found is None:
+        self._info("Searching for a start, press c to stop.")
+        self._is_stop_pressed = False
+        found = self._find_waiting_start(planner)
+        while found is None and not self._is_stop_pressed:
             key = self._keyboard.poll_key()
             if key is Key.STOP:
-                self._info("Stopped.")
-                return None
-            if key is Key.ENTER:
+                self._is_stop_pressed = True
+            elif key is Key.ENTER:
                 found = self._find_waiting_start(planner)
-            self._clock.sleep(KEY_POLL_PERIOD)
+            else:
+                self._clock.sleep(KEY_POLL_PERIOD)
+        if found is None:
+            self._info("Stopped.")
+            return None
         waiting_start, planner = found
         try:
             self._motion.move_to_joint_config(waiting_start.joint_angles)
@@ -541,7 +548,8 @@ class PuzzleMode:
         retime_waiting_start.
 
         Returns:
-            The run and the path with the refined table motion.
+            The run and the path with the refined table motion, None also
+            when c was pressed, see _poll_stop.
         """
         planner = self._refine_table_motion(
             planner, "now", min_baseline=SEARCH_BASELINE
@@ -564,7 +572,10 @@ class PuzzleMode:
             ),
             turn_time=turn_time,
             executor=self._search_executor,
+            should_stop=self._poll_stop,
         )
+        if self._is_stop_pressed:
+            return None
         search_time = self._clock.now() - search_start
         self._expected_search_time = search_time
         if not waiting_starts:
@@ -590,6 +601,8 @@ class PuzzleMode:
             "at the planned start",
             waiting_start.schedule.start_time,
         )
+        if self._is_stop_pressed:
+            return None
         try:
             waiting_start = retime_waiting_start(
                 waiting_start,
@@ -625,7 +638,8 @@ class PuzzleMode:
         Collects at least REFINE_SAMPLE_COUNT new plate poses, and more until
         the plate poses span min_baseline from the first measured one, and
         fits the motion to them and all collected before, see
-        refine_table_motion. Without them the path is returned unchanged.
+        refine_table_motion. Without them, or when c was pressed, see
+        _poll_stop, the path is returned unchanged.
 
         Args:
             planner: Path with the table motion so far.
@@ -648,6 +662,8 @@ class PuzzleMode:
             len(new_samples) < REFINE_SAMPLE_COUNT
             or new_samples[-1][0] < baseline_end
         ) and self._clock.now() <= deadline:
+            if self._poll_stop():
+                return planner
             self._take_plate_sample(new_samples)
             self._clock.sleep(FRAME_POLL_PERIOD)
         if len(new_samples) < REFINE_SAMPLE_COUNT:
@@ -659,6 +675,15 @@ class PuzzleMode:
         return self._fit_refined_motion(
             planner, new_samples, check_name, check_time
         )
+
+    def _poll_stop(self) -> bool:
+        """Returns True once c was pressed in the search of rod D.
+
+        Other keys pressed meanwhile are dropped.
+        """
+        if self._keyboard.poll_key() is Key.STOP:
+            self._is_stop_pressed = True
+        return self._is_stop_pressed
 
     def _take_plate_sample(
         self, new_samples: list[tuple[float, PlatePose]]

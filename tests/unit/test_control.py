@@ -47,6 +47,9 @@ class FakeRobot:
     def get_fk_pos(self):
         return np.eye(4)
 
+    def get_fk(self, joint_config):
+        return np.eye(4)
+
     def is_in_motion(self):
         return False
 

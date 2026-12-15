@@ -11,6 +11,8 @@ from hoop_guide.control import get_lead_time
 from hoop_guide.control import get_move_time
 from hoop_guide.estimation import TableMotion
 from hoop_guide.models.hoop_mount import FLANGE_TO_HOOP
+from hoop_guide.models.hoop_mount import HOOP_INNER_RADIUS
+from hoop_guide.models.hoop_mount import HOOP_RING_WIDTH
 from hoop_guide.planning import ARRIVAL_TOLERANCE
 from hoop_guide.planning import HANDLE_ANGLE_STEP
 from hoop_guide.planning import MARGIN_TURN_WINDOW
@@ -112,6 +114,9 @@ class FakeRobot:
         return bool(np.all(np.abs(joint_config) <= JOINT_LIMIT))
 
     def get_fk_pos(self):
+        return FLANGE_POSE
+
+    def get_fk(self, joint_config):
         return FLANGE_POSE
 
     def is_in_motion(self):
@@ -277,6 +282,29 @@ def test_get_hoop_pose_is_the_measured_flange_pose_moved_to_the_hoop():
     hoop_pose = Planning(FakeRobot()).get_hoop_pose()
 
     np.testing.assert_allclose(hoop_pose, FLANGE_POSE @ FLANGE_TO_HOOP)
+
+
+@pytest.mark.parametrize(
+    ("offset_from_center", "is_clear"),
+    [(0.0, True), (HOOP_INNER_RADIUS + HOOP_RING_WIDTH / 2, False)],
+    ids=["center", "ring"],
+)
+def test_rod_clearance_is_of_the_hoop_at_the_joint_angles(
+    offset_from_center, is_clear
+):
+    hoop_pose = FLANGE_POSE @ FLANGE_TO_HOOP
+    # Along the hoop axis, moved toward the handle.
+    rod_points = Points3D(
+        hoop_pose[:3, 3]
+        + offset_from_center * hoop_pose[:3, 0]
+        + np.linspace(-0.05, 0.05, 21)[:, np.newaxis] * hoop_pose[:3, 2]
+    )
+
+    clearance = Planning(FakeRobot()).get_rod_clearance(
+        JointConfig(np.zeros(6)), rod_points
+    )
+
+    assert (clearance > 0.0) is is_clear
 
 
 @pytest.mark.parametrize("is_moving", [True, False], ids=["moving", "still"])

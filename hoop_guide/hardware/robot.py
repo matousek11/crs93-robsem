@@ -199,7 +199,10 @@ class Robot:
 
         The pose is of the flange, the gripper and the hoop are not included.
         """
-        joint_config = self.get_joint_angles()
+        return self.get_fk(self.get_joint_angles())
+
+    def get_fk(self, joint_config: JointConfig) -> Pose:
+        """Returns the flange pose of a joint configuration."""
         return Pose(np.asarray(self._crs.fk(joint_config), dtype=np.float64))
 
     @property

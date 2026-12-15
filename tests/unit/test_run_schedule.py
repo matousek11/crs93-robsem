@@ -48,6 +48,8 @@ class FakeKinematics:
         lowest_x: Lower limit of the joint that is the hoop x [m], the
             joints have no other limits.
         wrist_bend: Angle of the wrist bend joint for a hoop pose [rad].
+        rod_clearance: Clearance from the rod for joint angles and rod
+            points [m].
     """
 
     def __init__(
@@ -56,8 +58,10 @@ class FakeKinematics:
         flip_below=None,
         lowest_x=-math.inf,
         wrist_bend=lambda pose: 1.0,
+        rod_clearance=lambda joint_config, rod_points: math.inf,
     ):
         self._is_reachable = is_reachable
+        self._rod_clearance = rod_clearance
         self._wrist_bend = wrist_bend
         self._flip_below = flip_below
         self._lowest_x = lowest_x
@@ -71,6 +75,9 @@ class FakeKinematics:
         lowest = np.full(6, -math.inf)
         lowest[0] = self._lowest_x
         return JointConfig(lowest), JointConfig(np.full(6, math.inf))
+
+    def get_rod_clearance(self, joint_config, rod_points):
+        return self._rod_clearance(joint_config, rod_points)
 
     def get_joint_configs(self, hoop_pose, rod_points=None):
         try:
@@ -492,6 +499,74 @@ def test_waiting_search_with_an_executor_and_nothing_in_reach_finds_no_run():
             turn_time=TABLE_TURN_TIME,
             executor=executor,
         )
+
+    assert waiting_starts == ()
+
+
+@pytest.mark.parametrize(
+    "rod_clearance",
+    [
+        lambda joint_config, rod_points: -0.001,
+        # The joints are the hoop position, see FakeKinematics, HOME is at
+        # 0 m.
+        lambda joint_config, rod_points: (
+            -0.001 if joint_config[2] < PLATE_HEIGHT else 1.0
+        ),
+    ],
+    ids=["everywhere", "move to the waiting pose"],
+)
+def test_waiting_search_without_clearance_from_the_rod_finds_no_run(
+    rod_clearance,
+):
+    waiting_starts = find_all_waiting(
+        rod_d_planner(), FakeKinematics(rod_clearance=rod_clearance)
+    )
+
+    assert waiting_starts == ()
+
+
+def test_waiting_search_with_the_rod_at_the_robot_on_the_rod_finds_no_run():
+    # The joints are the hoop position, see FakeKinematics. The hoop moves
+    # from high above to the waiting pose above LOW, then goes down below it.
+    high_above = JointConfig(np.array([0.4, 0.0, 1.0, 0.0, 0.0, 0.0]))
+    kinematics = FakeKinematics(
+        rod_clearance=lambda joint_config, rod_points: (
+            -0.001 if joint_config[2] < LOW else 1.0
+        )
+    )
+
+    waiting_starts = find_waiting_run_schedules(
+        rod_d_planner(),
+        kinematics,
+        high_above,
+        now=0.0,
+        earliest_start=0.0,
+        turn_time=TABLE_TURN_TIME,
+    )
+
+    assert waiting_starts == ()
+    assert find_waiting_run_schedules(
+        rod_d_planner(),
+        FakeKinematics(),
+        high_above,
+        now=0.0,
+        earliest_start=0.0,
+        turn_time=TABLE_TURN_TIME,
+    )
+
+
+def test_waiting_search_stopped_after_the_first_start_ends_there():
+    # The first start comes before the hoop could reach the waiting pose,
+    # later ones have runs, see the test with an executor.
+    waiting_starts = find_waiting_run_schedules(
+        rod_d_planner(),
+        FakeKinematics(),
+        HOME,
+        now=0.0,
+        earliest_start=0.0,
+        turn_time=TABLE_TURN_TIME,
+        should_stop=lambda: True,
+    )
 
     assert waiting_starts == ()
 
