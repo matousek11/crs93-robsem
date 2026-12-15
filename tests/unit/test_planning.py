@@ -388,7 +388,7 @@ def test_path_starts_at_the_sync_point_beyond_the_free_end():
         (Puzzle.B, 0.0),
         (Puzzle.C, 0.0),
         # On the diagonal of rod D from (0, 0.03) to (-0.015, 0.045).
-        (Puzzle.D, -0.01),
+        (Puzzle.D, 0.03 - STOP_HEIGHT),
     ],
     ids=["A1", "B", "C", "D"],
 )

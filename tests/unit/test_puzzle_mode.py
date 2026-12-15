@@ -509,7 +509,7 @@ def test_stop_while_following_the_bottom_goes_back_out_and_home():
         timed_keys=[(ENTER_TIME, Key.ENTER), (stop_at_bottom_time, Key.STOP)]
     )
 
-    assert "Stopped, going back out." in run.reporter.infos
+    assert "Stopped on the rod." in run.reporter.infos
     assert min(run.motion.heights()) == pytest.approx(BOTTOM_HEIGHT)
     assert run.motion.heights()[-1] == pytest.approx(SYNC_HEIGHT)
     assert run.robot.home_count == 1
@@ -873,8 +873,14 @@ ROD_D_SYNC_HEIGHT = PLATE_HEIGHT + 0.155
 ROD_D_SYNC_X = 0.085 + SYNC_DISTANCE
 
 
-def run_rod_d(**options):
-    return Run(**options).run(Puzzle.D)
+# After the hoop got to the bottom of rod D in every test, Enter returns it
+# home [s].
+ROD_D_HOME_TIME = 150.0
+
+
+def run_rod_d(timed_keys=(), **options):
+    timed_keys = [*timed_keys, (ROD_D_HOME_TIME, Key.ENTER)]
+    return Run(timed_keys=timed_keys, **options).run(Puzzle.D)
 
 
 def test_rod_d_hoop_moves_once_to_the_start_and_stands_there():
@@ -932,14 +938,63 @@ def test_rod_d_without_a_start_logs_the_table_and_the_plate(caplog):
     )
 
 
-def test_rod_d_run_goes_down_to_the_stop_height_and_back_home():
+def bottom_moves(run):
+    return [
+        (time, pose)
+        for time, pose in run.motion.moves
+        if pose[2, 3] == pytest.approx(BOTTOM_HEIGHT)
+    ]
+
+
+def test_rod_d_hoop_follows_the_bottom_until_enter_returns_it_home():
     run = run_rod_d()
 
-    heights = run.motion.heights()
-    assert min(heights) == pytest.approx(BOTTOM_HEIGHT)
-    assert heights[-1] == pytest.approx(ROD_D_SYNC_HEIGHT)
+    at_bottom = bottom_moves(run)
+    assert run.motion.heights()[-1] == pytest.approx(BOTTOM_HEIGHT)
+    assert at_bottom[-1][0] > ROD_D_HOME_TIME - 1.0
+    # The rod turns, the hoop goes around with it.
+    assert not np.allclose(at_bottom[0][1][:2, 3], at_bottom[-1][1][:2, 3])
     assert run.robot.home_count == 1
     assert run.reporter.warnings == []
+
+
+def test_rod_d_stop_while_following_the_bottom_stands_until_enter():
+    run = run_rod_d(timed_keys=[(ROD_D_HOME_TIME - 50.0, Key.STOP)])
+
+    assert bottom_moves(run)[-1][0] < ROD_D_HOME_TIME - 49.0
+    assert "The hoop stays at the bottom, press Enter to return home." in (
+        run.reporter.infos
+    )
+    assert run.robot.home_count == 1
+
+
+def test_rod_d_bottom_out_of_reach_while_following_stands_until_enter():
+    def is_reachable(pose, time):
+        return time < ROD_D_HOME_TIME - 50.0
+
+    run = run_rod_d(
+        is_reachable=is_reachable,
+        is_reachable_in_search=lambda pose, time: True,
+    )
+
+    assert "The bottom is out of reach" in run.reporter.warnings[0]
+    assert bottom_moves(run)[-1][0] < ROD_D_HOME_TIME - 49.0
+    assert run.robot.home_count == 1
+
+
+def test_rod_d_stop_on_the_rod_stays_there_until_enter_returns_it_home():
+    # A few steps down the rod after the start.
+    run = run_rod_d(timed_keys=[(D_WAITING_TIME + 16.5, Key.STOP)])
+
+    heights = run.motion.heights()
+    assert BOTTOM_HEIGHT < heights[-1] < ROD_D_SYNC_HEIGHT
+    assert heights[-1] == pytest.approx(min(heights))
+    assert any(
+        info.startswith("The hoop stays at path point")
+        for info in run.reporter.infos
+    )
+    assert run.robot.home_count == 1
+    assert run.clock.time >= ROD_D_HOME_TIME
 
 
 def test_rod_d_start_search_with_an_executor_goes_down_and_back_home():

@@ -234,7 +234,9 @@ class PuzzleMode:
     The c key stops the run where it is before the hoop goes down. On the
     rod it and an unreachable point both turn the hoop back out of the rod,
     because the rotating rod would push a standing hoop. Going back out is
-    not stopped by c.
+    not stopped by c. On rod D the hoop never went back out in the lab and
+    the task does not ask for it, the hoop stays where it got, see
+    _stay_on_the_rod.
 
     Args:
         motion: Moves the hoop.
@@ -313,7 +315,9 @@ class PuzzleMode:
                 return
             last_index = planner.point_count - 1
             reached_index = self._go_down(planner, last_index)
-            if not self._go_back_out(planner, reached_index):
+            if puzzle is Puzzle.D:
+                self._stay_on_the_rod(planner, reached_index, last_index)
+            elif not self._go_back_out(planner, reached_index):
                 return
         self._info("Puzzle done, returning home.")
         self._robot.soft_home()
@@ -787,24 +791,56 @@ class PuzzleMode:
     def _go_down(self, planner: RodPlanner, last_index: int) -> int:
         """Goes down the rod, returns the last path point reached."""
         self._log_table("Going down", planner.table_motion)
-        self._info("Going down the rod, press c to go back out.")
+        self._info("Going down the rod, press c to stop.")
         reached_index = _SYNC_INDEX
         try:
             for index in range(_SYNC_INDEX + 1, last_index + 1):
                 if self._keyboard.poll_key() is Key.STOP:
-                    self._info("Stopped, going back out.")
+                    self._info("Stopped on the rod.")
                     return reached_index
                 self._step(planner, index, phase=RunPhase.DOWN)
                 reached_index = index
             wait_end = self._clock.now() + BOTTOM_WAIT
             while self._clock.now() < wait_end:
                 if self._keyboard.poll_key() is Key.STOP:
-                    self._info("Stopped, going back out.")
+                    self._info("Stopped on the rod.")
                     return reached_index
                 self._step(planner, last_index, phase=RunPhase.BOTTOM)
         except (NoJointConfigError, ValueError) as error:
-            self._warn(f"Path point is out of reach, going back out: {error}")
+            self._warn(f"Path point is out of reach: {error}")
         return reached_index
+
+    def _stay_on_the_rod(
+        self, planner: RodPlanner, reached_index: int, last_index: int
+    ) -> None:
+        """Keeps the hoop on rod D until Enter is pressed.
+
+        At the bottom the hoop follows the last point as the rod turns. Short
+        of it, after c or a point out of reach, and when the bottom gets out
+        of reach or c is pressed while following it, the hoop stands. The
+        rotating rod then pushes it, the task allows touching the puzzle
+        once it is solved.
+        """
+        if reached_index == last_index:
+            self._info(
+                "At the bottom, the hoop follows the rod, press Enter to"
+                " return home, c to stop it."
+            )
+            try:
+                while (key := self._keyboard.poll_key()) is not Key.STOP:
+                    if key is Key.ENTER:
+                        return
+                    self._step(planner, last_index, phase=RunPhase.BOTTOM)
+            except (NoJointConfigError, ValueError) as error:
+                self._warn(f"The bottom is out of reach: {error}")
+        place = (
+            "at the bottom"
+            if reached_index == last_index
+            else f"at path point {reached_index} of {last_index}"
+        )
+        self._info(f"The hoop stays {place}, press Enter to return home.")
+        while self._keyboard.poll_key() is not Key.ENTER:
+            self._clock.sleep(KEY_POLL_PERIOD)
 
     def _go_back_out(self, planner: RodPlanner, reached_index: int) -> bool:
         """Goes up the rod to the synchronization point, False when it fails.
