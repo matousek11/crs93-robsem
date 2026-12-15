@@ -1,7 +1,10 @@
 """Entry point of the application, see MANUAL.md."""
 
+import concurrent.futures
 import contextlib
 import logging
+import multiprocessing
+import os
 import sys
 from collections import deque
 from collections.abc import Callable
@@ -34,6 +37,10 @@ from hoop_guide.vision import process_image
 logger = logging.getLogger(__name__)
 
 DEFAULT_HOMOGRAPHY_FILE = Path("config/homography.json")
+
+SEARCH_PROCESS_COUNT = max(1, (os.cpu_count() or 1) - 1)
+"""Number of processes of the start search of rod D, one core is left to the
+camera and the menu."""
 
 
 def _try_load_homography() -> Homography | None:
@@ -108,6 +115,13 @@ def main() -> int:
                 TerminalKeyReader(),
                 ui,
                 homography=homography,
+                search_executor=stack.enter_context(
+                    # Spawned, a fork would copy the camera thread's locks.
+                    concurrent.futures.ProcessPoolExecutor(
+                        SEARCH_PROCESS_COUNT,
+                        mp_context=multiprocessing.get_context("spawn"),
+                    )
+                ),
             ),
             extra_actions=extra_actions,
         ).run()

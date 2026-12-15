@@ -1,3 +1,4 @@
+import concurrent.futures
 import math
 
 import numpy as np
@@ -454,6 +455,45 @@ def test_turn_time_is_a_full_turn_at_the_table_speed():
 
 def test_turn_time_of_a_standing_table_is_infinite():
     assert get_turn_time(0.0) == math.inf
+
+
+def test_waiting_search_with_an_executor_finds_the_same_runs():
+    planner = rod_d_planner()
+
+    with concurrent.futures.ThreadPoolExecutor(2) as executor:
+        waiting_starts = find_waiting_run_schedules(
+            planner,
+            FakeKinematics(),
+            HOME,
+            now=0.0,
+            earliest_start=0.0,
+            turn_time=TABLE_TURN_TIME,
+            executor=executor,
+        )
+
+    expected_starts = find_all_waiting(planner)
+    assert expected_starts
+    assert [w.schedule.start_time for w in waiting_starts] == pytest.approx(
+        [w.schedule.start_time for w in expected_starts]
+    )
+    assert [w.schedule.joint_margin for w in waiting_starts] == pytest.approx(
+        [w.schedule.joint_margin for w in expected_starts]
+    )
+
+
+def test_waiting_search_with_an_executor_and_nothing_in_reach_finds_no_run():
+    with concurrent.futures.ThreadPoolExecutor(2) as executor:
+        waiting_starts = find_waiting_run_schedules(
+            rod_d_planner(),
+            FakeKinematics(lambda pose: False),
+            HOME,
+            now=0.0,
+            earliest_start=0.0,
+            turn_time=TABLE_TURN_TIME,
+            executor=executor,
+        )
+
+    assert waiting_starts == ()
 
 
 def test_waiting_search_tries_starts_for_one_turn():

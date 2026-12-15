@@ -1,3 +1,4 @@
+import concurrent.futures
 import math
 import re
 
@@ -314,6 +315,7 @@ class Run:
         frames_stop_after=None,
         homography=IDENTITY,
         plate_height=PLATE_HEIGHT,
+        search_executor=None,
     ):
         self.clock = FakeClock()
         self.motion = (motion_class or FakeMotion)(
@@ -346,6 +348,7 @@ class Run:
             homography=homography,
             plate_height=plate_height,
             clock=self.clock,
+            search_executor=search_executor,
         )
 
     def run(self, puzzle=Puzzle.A1):
@@ -894,6 +897,17 @@ def test_rod_d_run_goes_down_to_the_stop_height_and_back_home():
     heights = run.motion.heights()
     assert min(heights) == pytest.approx(BOTTOM_HEIGHT)
     assert heights[-1] == pytest.approx(ROD_D_SYNC_HEIGHT)
+    assert run.robot.home_count == 1
+    assert run.reporter.warnings == []
+
+
+def test_rod_d_start_search_with_an_executor_goes_down_and_back_home():
+    with concurrent.futures.ThreadPoolExecutor(2) as executor:
+        run = run_rod_d(
+            timed_keys=[(ENTER_TIME, Key.ENTER)], search_executor=executor
+        )
+
+    assert min(run.motion.heights()) == pytest.approx(BOTTOM_HEIGHT)
     assert run.robot.home_count == 1
     assert run.reporter.warnings == []
 

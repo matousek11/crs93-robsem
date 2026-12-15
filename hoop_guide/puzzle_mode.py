@@ -1,6 +1,7 @@
 """Run of one puzzle: the hoop goes through the rod of the rotating plate."""
 
 import collections
+import concurrent.futures
 import dataclasses
 import logging
 import math
@@ -245,6 +246,8 @@ class PuzzleMode:
         plate_height: Height of the plate top surface above the robot base
             [m], None when not measured.
         clock: Time of the camera frames.
+        search_executor: Runs the start search of rod D in several
+            processes, see find_waiting_run_schedules, None for one.
     """
 
     def __init__(  # noqa: PLR0913
@@ -258,8 +261,10 @@ class PuzzleMode:
         homography: Homography | None,
         plate_height: float | None = PLATE_HEIGHT,
         clock: Clock | None = None,
+        search_executor: concurrent.futures.Executor | None = None,
     ) -> None:
         self._motion = motion
+        self._search_executor = search_executor
         self._robot = robot
         self._frames = frames
         self._keyboard = keyboard
@@ -558,6 +563,7 @@ class PuzzleMode:
                 SEARCH_TIME_MARGIN * self._expected_search_time,
             ),
             turn_time=turn_time,
+            executor=self._search_executor,
         )
         search_time = self._clock.now() - search_start
         self._expected_search_time = search_time

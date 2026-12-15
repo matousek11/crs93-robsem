@@ -44,6 +44,14 @@ class Robot:
         self._is_real = is_real
         self._is_initialized = False
 
+    def __reduce__(self) -> tuple[type["Robot"], tuple[str, bool]]:
+        """Makes a copy sent to another process a virtual robot.
+
+        The connection to the controller stays in this process, the copy
+        only computes, e.g. in the start search of run_schedule.
+        """
+        return Robot, (self._name.lower(), False)
+
     @property
     def name(self) -> str:
         """Display name, e.g. CRS93."""

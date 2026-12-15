@@ -12,9 +12,13 @@ limit and the wrist getting straight, a run along either fails with a small
 error of the prediction or of the step times.
 """
 
+import concurrent.futures
 import dataclasses
 import enum
+import functools
 import math
+from collections.abc import Callable
+from collections.abc import Iterator
 
 import numpy as np
 
@@ -238,6 +242,7 @@ def find_waiting_run_schedules(  # noqa: PLR0913
     now: float,
     earliest_start: float,
     turn_time: float,
+    executor: concurrent.futures.Executor | None = None,
 ) -> tuple[WaitingStart, ...]:
     """Returns the runs that go down with the hoop waiting standing.
 
@@ -256,6 +261,10 @@ def find_waiting_run_schedules(  # noqa: PLR0913
     The search ends after the first start with a run of GOOD_JOINT_MARGIN.
     Which run to take is decided after the search, see choose_waiting_start.
 
+    The starts do not depend on each other, so an executor with several
+    processes tries them at the same time and the runs come out the same.
+    One process took 15 to 50 s on the lab computer on 2026-12-11.
+
     Args:
         planner: Path of the hoop.
         kinematics: Joint configurations and speeds of the robot.
@@ -265,58 +274,103 @@ def find_waiting_run_schedules(  # noqa: PLR0913
         earliest_start: time.monotonic of the earliest start to try, when
             the search is expected to have ended [s].
         turn_time: Time of one turn of the table, see get_turn_time [s].
+        executor: Runs the starts, e.g. a ProcessPoolExecutor, which gets
+            copies of planner and kinematics. None tries one start after
+            another here.
 
     Returns:
         The runs that go through, the earliest start first.
     """
     search_window = min(turn_time, MAX_WAITING_SEARCH_WINDOW)
     rod_points = _get_rod_points_during(planner, now, search_window)
+    start_times = [
+        earliest_start + search_index * WAITING_SEARCH_STEP
+        for search_index in range(
+            math.floor(search_window / WAITING_SEARCH_STEP) + 1
+        )
+    ]
+    find_at = functools.partial(
+        _find_waiting_starts_at,
+        planner,
+        kinematics,
+        joint_angles,
+        now,
+        rod_points,
+    )
     waiting_starts: list[WaitingStart] = []
-    for search_index in range(
-        math.floor(search_window / WAITING_SEARCH_STEP) + 1
-    ):
-        start_time = earliest_start + search_index * WAITING_SEARCH_STEP
-        for waiting_turn, waiting_angles in _get_waiting_turns(
-            planner, kinematics, start_time, rod_points
-        ):
-            lead_time = control.get_lead_time(
-                control.get_move_time(
-                    joint_angles, waiting_angles, kinematics.joint_speeds
-                )
-            )
-            if now + lead_time + WAIT_MARGIN > start_time:
-                continue
-            waiting_pose = planner.get_hoop_pose(
-                start_time, _SYNC_INDEX, waiting_turn
-            )
-            if not is_clear_of_rod(waiting_pose, rod_points):
-                continue
-            schedule = _simulate_run(
-                planner,
-                kinematics,
-                waiting_angles,
-                waiting_turn,
-                start_time,
-            )
-            if (
-                schedule is not None
-                and schedule.joint_margin >= MIN_JOINT_MARGIN
-            ):
-                waiting_starts.append(
-                    WaitingStart(
-                        hoop_pose=waiting_pose,
-                        hoop_turn=waiting_turn,
-                        joint_angles=waiting_angles,
-                        lead_time=lead_time,
-                        schedule=schedule,
-                    )
-                )
+    for found_starts in _find_at_every_start(find_at, start_times, executor):
+        waiting_starts.extend(found_starts)
         if any(
             waiting_start.schedule.joint_margin >= GOOD_JOINT_MARGIN
             for waiting_start in waiting_starts
         ):
             break
     return tuple(waiting_starts)
+
+
+def _find_at_every_start(
+    find_at: Callable[[float], list[WaitingStart]],
+    start_times: list[float],
+    executor: concurrent.futures.Executor | None,
+) -> Iterator[list[WaitingStart]]:
+    """Yields find_at of every start, in the order of start_times.
+
+    With an executor all starts are submitted at once. When the caller stops
+    taking them, those that did not begin yet are cancelled.
+    """
+    if executor is None:
+        yield from map(find_at, start_times)
+        return
+    futures = [
+        executor.submit(find_at, start_time) for start_time in start_times
+    ]
+    try:
+        for future in futures:
+            yield future.result()
+    finally:
+        for future in futures:
+            future.cancel()
+
+
+def _find_waiting_starts_at(  # noqa: PLR0913, PLR0917
+    planner: RodPlanner,
+    kinematics: Kinematics,
+    joint_angles: JointConfig,
+    now: float,
+    rod_points: Points3D,
+    start_time: float,
+) -> list[WaitingStart]:
+    """Returns the runs of one start, see find_waiting_run_schedules."""
+    waiting_starts: list[WaitingStart] = []
+    for waiting_turn, waiting_angles in _get_waiting_turns(
+        planner, kinematics, start_time, rod_points
+    ):
+        lead_time = control.get_lead_time(
+            control.get_move_time(
+                joint_angles, waiting_angles, kinematics.joint_speeds
+            )
+        )
+        if now + lead_time + WAIT_MARGIN > start_time:
+            continue
+        waiting_pose = planner.get_hoop_pose(
+            start_time, _SYNC_INDEX, waiting_turn
+        )
+        if not is_clear_of_rod(waiting_pose, rod_points):
+            continue
+        schedule = _simulate_run(
+            planner, kinematics, waiting_angles, waiting_turn, start_time
+        )
+        if schedule is not None and schedule.joint_margin >= MIN_JOINT_MARGIN:
+            waiting_starts.append(
+                WaitingStart(
+                    hoop_pose=waiting_pose,
+                    hoop_turn=waiting_turn,
+                    joint_angles=waiting_angles,
+                    lead_time=lead_time,
+                    schedule=schedule,
+                )
+            )
+    return waiting_starts
 
 
 def get_turn_time(angular_velocity: float) -> float:
