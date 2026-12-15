@@ -895,6 +895,43 @@ def test_rod_d_hoop_moves_once_to_the_start_and_stands_there():
     )
 
 
+def test_rod_d_log_has_the_table_and_the_plate_when_going_down(caplog):
+    with caplog.at_level("INFO", logger="hoop_guide.puzzle_mode"):
+        run = run_rod_d()
+
+    going_down = next(
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("Going down:")
+    )
+    assert (
+        f"center of rotation ({ROTATION_CENTER[0]:.4f},"
+        f" {ROTATION_CENTER[1]:.4f}) m" in going_down
+    )
+    assert f"{ROTATION_RADIUS * 1000:.1f} mm from it" in going_down
+    assert f"turning left at {ANGULAR_VELOCITY:.4f} rad/s" in going_down
+    # Logged when the first step is sent, at the start.
+    plate = plate_pose_at(run.motion.moves[1][0])
+    heading = math.degrees(math.remainder(plate.heading, 2 * math.pi))
+    heading_match = re.search(r"heading ([+-][\d.]+) deg", going_down)
+    assert heading_match is not None
+    logged_heading = float(heading_match[1])
+    assert logged_heading == pytest.approx(heading, abs=0.5)
+
+
+def test_rod_d_without_a_start_logs_the_table_and_the_plate(caplog):
+    with caplog.at_level("INFO", logger="hoop_guide.puzzle_mode"):
+        run_rod_d(
+            timed_keys=[(D_SEARCH_TIME + 3.0, Key.STOP)],
+            is_reachable=lambda pose, time: pose[2, 3] >= LOW_HEIGHT,
+        )
+
+    assert any(
+        record.getMessage().startswith("No run found: center of rotation")
+        for record in caplog.records
+    )
+
+
 def test_rod_d_run_goes_down_to_the_stop_height_and_back_home():
     run = run_rod_d()
 

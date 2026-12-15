@@ -79,6 +79,8 @@ Puzzle D replaces steps 3 and 4 with these three, because the robot cannot follo
 
 Every step is aimed where the rod will be when the robot arrives: the time of the move at the joint speeds of `ctu_crs`, times `MOVE_TIME_FACTOR` for speeding up and slowing down, plus `MOVE_OVERHEAD`. The next step is sent when the robot stands still. The log has the expected and the real time, the handle angle and the joint angles of every step.
 
+For a map of where runs go through, the log has the center of rotation, the plate center and its distance from it, the heading of the plate x axis, along which the free end of rod D points, and the direction and speed of the table: after the measurement and every refinement (`Table motion measured`, `Table motion refined`), when no run is found (`No run found`, `No run in time`) and when the hoop starts down the rod (`Going down`).
+
 To compare the simulation with the real run, the log also has:
 
 - `Simulated step ...` for every step of the chosen run: when it is sent and arrives, counted from the start, its handle angle and joint angles. `Simulated run: ...` sums it up with the joint margin and how long the search took.

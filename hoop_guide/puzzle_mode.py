@@ -357,6 +357,7 @@ class PuzzleMode:
             f"The table turns {direction} at"
             f" {abs(tracker.motion.angular_velocity):.3f} rad/s."
         )
+        self._log_table("Table motion measured", tracker.motion)
         return tracker.motion
 
     def _synchronize(self, planner: RodPlanner) -> bool:
@@ -579,6 +580,7 @@ class PuzzleMode:
         search_time = self._clock.now() - search_start
         self._expected_search_time = search_time
         if not waiting_starts:
+            self._log_table("No run found", planner.table_motion)
             self._warn(
                 "No run down the rod with the joints"
                 f" {math.degrees(MIN_JOINT_MARGIN):.0f} deg from their limits"
@@ -590,6 +592,7 @@ class PuzzleMode:
             waiting_starts, self._clock.now(), turn_time
         )
         if waiting_start is None:
+            self._log_table("No run in time", planner.table_motion)
             self._warn(
                 f"The search took {search_time:.1f} s, the hoop would not"
                 " reach any start it found in time. Press Enter to search"
@@ -743,6 +746,7 @@ class PuzzleMode:
             " off the previous prediction."
         )
         self._table_motion = refined_motion
+        self._log_table("Table motion refined", refined_motion)
         return planner.with_table_motion(refined_motion)
 
     def _accept_schedule(
@@ -782,6 +786,7 @@ class PuzzleMode:
 
     def _go_down(self, planner: RodPlanner, last_index: int) -> int:
         """Goes down the rod, returns the last path point reached."""
+        self._log_table("Going down", planner.table_motion)
         self._info("Going down the rod, press c to go back out.")
         reached_index = _SYNC_INDEX
         try:
@@ -1038,6 +1043,15 @@ class PuzzleMode:
             f" {markers})"
         )
 
+    def _log_table(self, event: str, table_motion: TableMotion) -> None:
+        """Logs the table motion and the plate now, see _describe_table.
+
+        For a map of where the runs go through.
+        """
+        logger.info(
+            "%s: %s.", event, _describe_table(table_motion, self._clock.now())
+        )
+
     def _info(self, message: str) -> None:
         logger.info(message)
         self._reporter.info(message)
@@ -1045,6 +1059,27 @@ class PuzzleMode:
     def _warn(self, message: str) -> None:
         logger.warning(message)
         self._reporter.warning(message)
+
+
+def _describe_table(table_motion: TableMotion, time: float) -> str:
+    """Describes the table motion and the plate at a time for the log.
+
+    The heading is that of the plate x axis, along which the free end of
+    rod D points, from the robot x axis.
+    """
+    plate = table_motion.predict(time)
+    heading = math.degrees(math.remainder(plate.heading, 2 * math.pi))
+    direction = "left" if table_motion.is_rotating_leftwise else "right"
+    distance = math.hypot(
+        plate.x - table_motion.center_x, plate.y - table_motion.center_y
+    )
+    return (
+        f"center of rotation ({table_motion.center_x:.4f},"
+        f" {table_motion.center_y:.4f}) m, plate center ({plate.x:.4f},"
+        f" {plate.y:.4f}) m, {distance * _MILLIMETERS_PER_METER:.1f} mm from"
+        f" it, heading {heading:+.1f} deg, turning"
+        f" {direction} at {abs(table_motion.angular_velocity):.4f} rad/s"
+    )
 
 
 def _describe_turn(hoop_turn: HoopTurn) -> str:
