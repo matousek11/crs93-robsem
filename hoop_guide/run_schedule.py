@@ -92,7 +92,9 @@ spent on the check in the log, see PuzzleMode._log_check [s]."""
 # other, where no start before 39 s had a run of 3 deg.
 # Runs of rod D with 0.7 and 1.2 deg failed on the rod in the lab on
 # 2026-12-01, the joint configuration flipped, one with 5.3 deg went down.
-MIN_JOINT_MARGIN = math.radians(2.0)
+# Lowered from 2 deg on 2026-12-15: with the table 7 cm nearer the robot and
+# turning left the best run had 1.8 deg, no run was found.
+MIN_JOINT_MARGIN = math.radians(1.5)
 """Smallest joint margin of a run of rod D that is used, see
 find_waiting_run_schedules [rad]."""
 

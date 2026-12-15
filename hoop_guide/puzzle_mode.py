@@ -587,7 +587,7 @@ class PuzzleMode:
             self._log_table("No run found", planner.table_motion)
             self._warn(
                 "No run down the rod with the joints"
-                f" {math.degrees(MIN_JOINT_MARGIN):.0f} deg from their limits"
+                f" {math.degrees(MIN_JOINT_MARGIN):.1f} deg from their limits"
                 " in one turn of the table. Press Enter to search again, c to"
                 " stop."
             )

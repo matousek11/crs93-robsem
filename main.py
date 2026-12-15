@@ -18,6 +18,7 @@ from hoop_guide.estimation import fit_table_motion
 from hoop_guide.hardware.robot import Robot
 from hoop_guide.keyboard import TerminalKeyReader
 from hoop_guide.logs import LOG_FILE_NAME
+from hoop_guide.logs import describe_software_version
 from hoop_guide.logs import setup_logging
 from hoop_guide.manual_mode import ManualMode
 from hoop_guide.planning import Planning
@@ -66,6 +67,7 @@ def main() -> int:
     config = parse_args()
     run_dir = setup_logging()
     logger.info("Started with %s.", config)
+    logger.info("Software: %s.", describe_software_version())
     ui = RichUI()
     try:
         robot = Robot(config.robot, config.is_real)
